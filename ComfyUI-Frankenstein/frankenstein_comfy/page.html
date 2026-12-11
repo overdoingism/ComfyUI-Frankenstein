@@ -1,0 +1,168 @@
+<!doctype html>
+<!-- page.html - /frankenstein/ 的網頁（設定＋狀態）。本檔由 Claude（AI）撰寫，2026-12-02。
+     和 AI 代理用的是同一組 API（api/settings、api/status），每 3 秒更新一次，別人（或代理）改了設定這裡也看得到。
+     內容依各插件註冊的區段（api/status 的 sections）產生：有設定欄位的區段顯示成下拉選單，狀態逐列顯示。 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frankenstein</title>
+<style>
+  :root { --bg: #f7f7f5; --card: #ffffff; --fg: #1d1d1b; --muted: #6b6b66; --line: #deded8; --accent: #b4540f; --ok: #2f7d32; --warn: #a15c00; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1b1b1a; --card: #252523; --fg: #ececea; --muted: #a2a29c; --line: #3a3a37; --accent: #f08a3c; --ok: #7cc47f; --warn: #e0a24a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+  .row { display: grid; grid-template-columns: 180px 1fr; gap: 8px 12px; align-items: center; margin-bottom: 10px; }
+  @media (max-width: 520px) { .row { grid-template-columns: 1fr; } }
+  select { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); max-width: 240px; }
+  .note { color: var(--muted); font-size: 13px; margin: 8px 0 0; }
+  .plugin { color: var(--muted); font-weight: normal; font-size: 12px; }
+  .msg { font-size: 13px; min-height: 1.5em; margin-top: 6px; }
+  .msg.ok { color: var(--ok); } .msg.err { color: var(--warn); }
+  dl { display: grid; grid-template-columns: 180px 1fr; gap: 4px 12px; margin: 0; }
+  @media (max-width: 520px) { dl { grid-template-columns: 1fr; } dd { margin-bottom: 6px; } }
+  dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+  h3 { font-size: 13px; margin: 14px 0 6px; color: var(--accent); }
+  code, pre { font: 12px/1.5 ui-monospace, Consolas, monospace; }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 10px; overflow-x: auto; margin: 6px 0 0; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Frankenstein</h1>
+  <p class="sub">GPU kernels and patches for ComfyUI on gfx1201. This page and AI agents use the same API.</p>
+
+  <div id="settings"></div>
+
+  <section>
+    <h2>Status</h2>
+    <div id="status"><p class="note">loading…</p></div>
+    <h3>Last queued workflow</h3>
+    <dl id="queued"><dd>none yet</dd></dl>
+    <details><summary>raw status JSON</summary><pre id="raw"></pre></details>
+  </section>
+
+  <section>
+    <h2>API (for scripts and AI agents)</h2>
+    <pre id="api"></pre>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const base = new URL(".", location.href).href;          // .../frankenstein/
+let layout = null;                                       // 目前畫出來的區段與欄位（變了才重畫）
+const sels = {};                                         // "區段/key" → <select>
+
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  Object.assign(e, props || {});
+  e.append(...kids);
+  return e;
+}
+function json1(o) {                                     // 一行的 JSON，冒號與逗號後面加空白
+  if (o === null || typeof o !== "object") return JSON.stringify(o);
+  return "{" + Object.entries(o).map(([k, v]) => JSON.stringify(k) + ": " + json1(v)).join(", ") + "}";
+}
+function dl(el, rows) {
+  el.innerHTML = "";
+  for (const [k, v] of rows) el.append(h("dt", { textContent: k }), h("dd", { textContent: v }));
+}
+async function post(patch, msg) {
+  const r = await fetch(base + "api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) });
+  const s = await r.json();
+  fillSettings(s.settings);
+  msg.className = "msg " + (r.ok ? "ok" : "err");
+  msg.textContent = r.ok ? "Saved. Applies to workflows queued from now on." : s.error;
+}
+function buildSettings(st) {
+  const sig = JSON.stringify(Object.entries(st.sections).map(([n, s]) => [n, s.title, s.plugin, s.note, s.fields]));
+  if (sig === layout) return;
+  layout = sig;
+  const root = $("settings");
+  root.innerHTML = "";
+  for (const k of Object.keys(sels)) delete sels[k];
+  let example = null;
+  for (const [name, sec] of Object.entries(st.sections)) {
+    if (!sec.fields.length) continue;
+    const msg = h("div", { className: "msg" });
+    const card = h("section", null, h("h2", null, sec.title + " ", h("span", { className: "plugin", textContent: sec.plugin || "" })));
+    for (const f of sec.fields) {
+      const id = name + "/" + f.key;
+      const sel = h("select", { id });
+      for (const v of f.choices) sel.add(new Option(v, v));
+      sel.addEventListener("change", () => post({ [name]: { [f.key]: sel.value } }, msg));
+      sels[id] = sel;
+      card.append(h("div", { className: "row" }, h("label", { htmlFor: id, textContent: f.label || f.key }), sel));
+    }
+    card.append(msg);
+    if (sec.note) card.append(h("p", { className: "note", textContent: sec.note }));
+    root.append(card);
+    if (!example) {
+      example = { [name]: {} };
+      for (const f of sec.fields.slice(0, 2)) example[name][f.key] = f.choices[1] ?? f.default;
+    }
+  }
+  if (!root.children.length)
+    root.append(h("section", null, h("h2", { textContent: "Settings" }),
+      h("p", { className: "note", textContent: "No plugin has registered settings (for example, install ComfyUI-Frankenstein-GGUF)." })));
+  $("api").textContent =
+    "curl " + base + "api/settings\n" +
+    (example ? "curl -X POST " + base + "api/settings -H \"Content-Type: application/json\" \\\n" +
+      "     -d '" + json1(example) + "'\n" : "") +
+    "curl " + base + "api/status\n\n" +
+    "To skip the global settings for one request, add to the /prompt body:\n" +
+    "  \"extra_data\": {\"frankenstein\": {\"global\": false}}";
+}
+function fillSettings(settings) {
+  for (const [id, sel] of Object.entries(sels)) {
+    const [name, key] = id.split("/");
+    const v = settings[name] && settings[name][key];
+    if (v !== undefined && document.activeElement !== sel) sel.value = v;
+  }
+}
+function buildStatus(st) {
+  const root = $("status");
+  root.innerHTML = "";
+  for (const [name, sec] of Object.entries(st.sections)) {
+    const rows = (sec.status && sec.status.rows) || [];
+    const d = h("dl");
+    dl(d, rows.length ? rows : [["status", "(none)"]]);
+    root.append(h("h3", { textContent: sec.title }), d);
+  }
+  if (!root.children.length) root.append(h("p", { className: "note", textContent: "No sections registered." }));
+  const q = st.last_queued;
+  if (q) {
+    const rows = [["time", q.time], ["prompt id", q.prompt_id], ["source", q.source || "(not given)"]];
+    if (q.result) rows.push(["result", q.result]);
+    for (const [name, s] of Object.entries(q.sections || {})) {
+      rows.push([(st.sections[name] && st.sections[name].title) || name, s.result || ""]);
+      for (const [k, v] of s.rows || []) rows.push([" " + k, v]);
+    }
+    dl($("queued"), rows);
+  }
+}
+async function refresh() {
+  try {
+    const st = await (await fetch(base + "api/status")).json();
+    buildSettings(st);
+    fillSettings(st.settings);
+    buildStatus(st);
+    $("raw").textContent = JSON.stringify(st, null, 2);
+  } catch (e) {
+    $("status").innerHTML = "";
+    $("status").append(h("p", { className: "msg err", textContent: "Cannot reach ComfyUI: " + e }));
+  }
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

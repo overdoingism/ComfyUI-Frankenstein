@@ -1,0 +1,35 @@
+diff --git a/projects/hipblaslt/library/src/amd_detail/rocblaslt/src/tensile_host.cpp b/projects/hipblaslt/library/src/amd_detail/rocblaslt/src/tensile_host.cpp
+index 675214d..a2ee862 100644
+--- a/projects/hipblaslt/library/src/amd_detail/rocblaslt/src/tensile_host.cpp
++++ b/projects/hipblaslt/library/src/amd_detail/rocblaslt/src/tensile_host.cpp
+@@ -58,6 +58,7 @@
+ #include <Tensile/hip/HipSolutionAdapter.hpp>
+ #include <Tensile/hip/HipUtils.hpp>
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <complex>
+ #include <exception>
+@@ -4765,9 +4766,21 @@ rocblaslt_status getAllSolutions(MyProblem&
+ 
+     heuristicResults.resize(solutions.size());
+ 
++    // std::set<std::shared_ptr<...>> is ordered by pointer address, which differs from process
++    // to process. Walk the candidates in solution-index order so the result is deterministic.
++    // Backport of ROCm/rocm-libraries#11340 (rewritten; same behavior).
++    std::vector<std::shared_ptr<TensileLite::ContractionSolution>> orderedSolutions(
++        solutions.begin(), solutions.end());
++    std::sort(orderedSolutions.begin(),
++              orderedSolutions.end(),
++              [](const std::shared_ptr<TensileLite::ContractionSolution>& lhs,
++                 const std::shared_ptr<TensileLite::ContractionSolution>& rhs) {
++                  return lhs->index < rhs->index;
++              });
++
+     int i                 = 0;
+     int duplicated_counts = 0;
+-    for(auto solution : solutions)
++    for(auto solution : orderedSolutions)
+     {
+         // Custom kernels don't support general batched mode (pointer arrays)
+         // Only check for ContractionProblemGemm (grouped gemm doesn't use batchMode)

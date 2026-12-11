@@ -1,0 +1,9 @@
+# ComfyUI-Frankenstein-GGUF is a fork of city96/ComfyUI-GGUF (Apache-2.0).
+# Changed 2026-12-06 by Claude (AI): name, description and version are this fork's; [project.urls] and [tool.comfy]
+# (the ComfyUI Registry entry of the original) removed so that tools do not take this fork for the original package.
+[project]
+name = "comfyui-frankenstein-gguf"
+description = "Fork of ComfyUI-GGUF (GGUF quantization support for native ComfyUI models) with GPU kernels for AMD RDNA4 (gfx1201)."
+version = "0.1.0"
+license = { file = "LICENSE" }
+dependencies = ["gguf>=0.13.0", "sentencepiece", "protobuf"]

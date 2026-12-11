@@ -1,0 +1,291 @@
+diff --git a/aten/src/ATen/hip/HIPBlas.cpp b/aten/src/ATen/hip/HIPBlas.cpp
+--- a/aten/src/ATen/hip/HIPBlas.cpp
++++ b/aten/src/ATen/hip/HIPBlas.cpp
+@@ -19,6 +19,7 @@
+ #include <c10/hip/HIPStream.h>
+ #include <c10/util/hash.h>
+ #include <algorithm>
++#include <cctype>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -270,6 +271,44 @@
+ // FRANKEN_BLT_F32_PRIO_END
+ static_assert(std::size(kPrio) == std::size(kEdgeGflop) + 1);
+ 
++// FRANKEN_BLT_LOWP (off by default): for the bf16/f16 shapes listed below, when the heuristic picks one
++// of a rule's `from` solutions, a faster solution that accumulates along k in the same order is used
++// instead, so the result is bit-identical (candidates timed with TunableOp and compared bit by bit
++// on gfx1201). Other picks, shapes not listed, and any failure keep the stock heuristic.
++enum DtypeId : int { kNone = 0, kF32 = 1, kBF16 = 2, kF16 = 3 };
++
++template <typename T>
++constexpr DtypeId dtype_id() {
++  if constexpr (std::is_same_v<T, float>) {
++    return kF32;
++  } else if constexpr (std::is_same_v<T, at::BFloat16>) {
++    return kBF16;
++  } else if constexpr (std::is_same_v<T, at::Half>) {
++    return kF16;
++  } else {
++    return kNone;
++  }
++}
++
++// TN problems (F.linear): m = out features, k = in features, n = tokens in [n_min, n_max].
++// epilogue 0 = plain GEMM, otherwise the hipBLASLt epilogue (bias). Unused `from` slots are -1.
++struct LowpRule {
++  DtypeId dtype;
++  int epilogue;
++  int64_t m, k, n_min, n_max;
++  int from[2];
++  int solution;
++};
++// FRANKEN_BLT_LOWP_RULES_BEGIN
++// H3 DiT Linear layers (bf16, no bias): qkv 5376->21504, ffn up 5376->28672, ffn down 14336->5376.
++// Measured from 4096 to 49152 tokens; the n_min of each rule is where the swap stops being faster.
++constexpr LowpRule kLowp[] = {
++    {kBF16, 0, 21504, 5376, 8192, 65536, {107545, 107347}, 107350},
++    {kBF16, 0, 28672, 5376, 8192, 65536, {107545, 107347}, 107350},
++    {kBF16, 0, 5376, 14336, 4096, 65536, {107517, -1}, 107560},
++};
++// FRANKEN_BLT_LOWP_RULES_END
++
+ using AlgoList = std::vector<std::pair<int, hipblasLtMatmulAlgo_t>>;
+ 
+ // gemm passes num_batches == 0 (one matrix), bgemm the batch count.
+@@ -287,9 +326,10 @@
+   return v != nullptr && std::strcmp(v, "1") == 0;
+ }
+ 
+-bool enabled() {
+-  static const bool on = env_is_1("FRANKEN_BLT_F32");
+-  return on;
++bool enabled(DtypeId dtype) {
++  static const bool f32 = env_is_1("FRANKEN_BLT_F32");
++  static const bool lowp = env_is_1("FRANKEN_BLT_LOWP");
++  return dtype == kF32 ? f32 : (dtype == kBF16 || dtype == kF16) && lowp;
+ }
+ 
+ bool verbose() {
+@@ -299,82 +339,108 @@
+ 
+ struct Key {
+   int device;
++  DtypeId dtype;
+   char ta, tb;
+   int epilogue;
+   bool beta0;
+   int64_t m, n, k, lda, ldb, ldc, ldd, batches, sa, sb, sc;
+   bool operator==(const Key& o) const {
+-    return std::tie(device, ta, tb, epilogue, beta0, m, n, k, lda, ldb, ldc, ldd, batches, sa, sb, sc) ==
+-        std::tie(o.device, o.ta, o.tb, o.epilogue, o.beta0, o.m, o.n, o.k, o.lda, o.ldb, o.ldc, o.ldd, o.batches, o.sa, o.sb, o.sc);
++    return std::tie(device, dtype, ta, tb, epilogue, beta0, m, n, k, lda, ldb, ldc, ldd, batches, sa, sb, sc) ==
++        std::tie(o.device, o.dtype, o.ta, o.tb, o.epilogue, o.beta0, o.m, o.n, o.k, o.lda, o.ldb, o.ldc, o.ldd, o.batches,
++                 o.sa, o.sb, o.sc);
+   }
+ };
+ 
+ struct KeyHash {
+   size_t operator()(const Key& x) const {
+     size_t h = 0;
+-    for (int64_t v : {int64_t(x.device), int64_t(x.ta), int64_t(x.tb), int64_t(x.epilogue), int64_t(x.beta0), x.m, x.n,
+-                      x.k, x.lda, x.ldb, x.ldc, x.ldd, x.batches, x.sa, x.sb, x.sc}) {
++    for (int64_t v : {int64_t(x.device), int64_t(x.dtype), int64_t(x.ta), int64_t(x.tb), int64_t(x.epilogue),
++                      int64_t(x.beta0), x.m, x.n, x.k, x.lda, x.ldb, x.ldc, x.ldd, x.batches, x.sa, x.sb, x.sc}) {
+       h = c10::hash_combine(h, std::hash<int64_t>()(v));
+     }
+     return h;
+   }
+ };
+ 
+-// Listed solutions available on this device, one list per size bucket in list order; all lists are
+-// empty if the device is not gfx1201 or hipBLASLt is not the measured version.
+-const std::vector<AlgoList>& device_algos(hipblasLtHandle_t handle, int device) {
++// The listed solutions (fp32 lists and bf16/f16 rules) by index, empty if the device is not gfx1201
++// or hipBLASLt is not the measured version.
++const std::unordered_map<int, hipblasLtMatmulAlgo_t>& device_algos(hipblasLtHandle_t handle, int device) {
+   static std::mutex mu;
+-  static std::unordered_map<int, std::vector<AlgoList>> all;
++  static std::unordered_map<int, std::unordered_map<int, hipblasLtMatmulAlgo_t>> all;
+   std::lock_guard<std::mutex> lock(mu);
+   auto found = all.find(device);
+   if (found != all.end()) {
+     return found->second;
+   }
+-  auto& lists = all[device];
+-  lists.resize(std::size(kPrio));
++  auto& by_index = all[device];
+   const std::string arch = at::cuda::getDeviceProperties(static_cast<c10::DeviceIndex>(device))->gcnArchName;
+   if (arch.rfind("gfx1201", 0) != 0) {
+-    return lists;
++    return by_index;
+   }
+   int version = 0;
+   std::string rev(128, '\0');
+   hipblasLtGetVersion(handle, &version);
+   hipblasLtGetGitRevision(handle, rev.data());
+   if (version != kVersion || std::strncmp(rev.c_str(), kGitRev, sizeof(kGitRev) - 1) != 0) {
+-    TORCH_WARN("FRANKEN_BLT_F32: hipBLASLt ", version, "-", rev.c_str(), " is not the measured ", kVersion, "-", kGitRev,
+-               "; fp32 GEMMs keep the stock heuristic");
+-    return lists;
++    TORCH_WARN("FRANKEN_BLT_F32/FRANKEN_BLT_LOWP: hipBLASLt ", version, "-", rev.c_str(), " is not the measured ",
++               kVersion, "-", kGitRev, "; GEMMs keep the stock heuristic");
++    return by_index;
+   }
+   std::vector<int> idx;
+   for (const auto& row : kPrio) {
+     idx.insert(idx.end(), std::begin(row), std::end(row));
+   }
++  for (const auto& r : kLowp) {
++    idx.push_back(r.solution);
++  }
+   std::vector<hipblasLtMatmulHeuristicResult_t> res;
+-  std::unordered_map<int, hipblasLtMatmulAlgo_t> by_index;
+   if (hipblaslt_ext::getAlgosFromIndex(handle, idx, res) == HIPBLAS_STATUS_SUCCESS) {
+     for (auto& r : res) {
+       by_index.emplace(hipblaslt_ext::getIndexFromAlgo(r.algo), r.algo);
+     }
+   }
+-  for (size_t b = 0; b < std::size(kPrio); ++b) {
+-    for (int i : kPrio[b]) {
+-      auto it = by_index.find(i);
+-      if (it != by_index.end()) {
+-        lists[b].emplace_back(i, it->second);
++  if (verbose()) {
++    std::fprintf(stderr, "[FRANKEN_BLT] device %d %s, hipBLASLt %d-%s: %zu solutions\n", device, arch.c_str(), version,
++                 rev.c_str(), by_index.size());
++  }
++  return by_index;
++}
++
++bool lowp_shape(const LowpRule& r, const Key& key) {
++  return r.dtype == key.dtype && r.epilogue == key.epilogue && key.ta == 'T' && key.tb == 'N' && key.batches <= 1 &&
++      r.m == key.m && r.k == key.k && key.n >= r.n_min && key.n <= r.n_max;
++}
++
++// Solutions to try for this problem, in order: the fp32 list of its size bucket, or the bf16/f16 rules
++// that match it and the heuristic's pick `heuristic`.
++AlgoList candidates(hipblasLtHandle_t handle, const Key& key, int heuristic) {
++  const auto& by_index = device_algos(handle, key.device);
++  AlgoList list;
++  auto add = [&](int i) {
++    auto it = by_index.find(i);
++    if (it != by_index.end()) {
++      list.emplace_back(i, it->second);
++    }
++  };
++  if (key.dtype == kF32) {
++    for (int i : kPrio[bucket_of(key.m, key.n, key.k, key.batches)]) {
++      add(i);
++    }
++  } else {
++    for (const auto& r : kLowp) {
++      if (lowp_shape(r, key) && heuristic >= 0 &&
++          std::find(std::begin(r.from), std::end(r.from), heuristic) != std::end(r.from)) {
++        add(r.solution);
+       }
+     }
+   }
+-  if (verbose()) {
+-    std::fprintf(stderr, "[FRANKEN_BLT_F32] device %d %s, hipBLASLt %d-%s: %zu solutions, %zu size buckets\n", device,
+-                 arch.c_str(), version, rev.c_str(), by_index.size(), std::size(kPrio));
+-  }
+-  return lists;
++  return list;
+ }
+ 
+ // True when `algo` is ready for hipblasLtMatmul on this problem (matmulIsAlgoSupported done).
+ bool pick(hipblasLtHandle_t handle, const Key& key, hipblasLtMatmulDesc_t desc, const void* alpha, const void* beta,
+           hipblasLtMatrixLayout_t a, hipblasLtMatrixLayout_t b, hipblasLtMatrixLayout_t c, hipblasLtMatrixLayout_t d,
+-          size_t workspace, hipblasLtMatmulAlgo_t& algo) {
++          hipblasLtMatmulPreference_t pref, size_t workspace, hipblasLtMatmulAlgo_t& algo) {
+   struct Choice {
+     int pos;
+     hipblasLtMatmulAlgo_t algo;
+@@ -383,8 +449,18 @@
+   auto it = cache.find(key);
+   if (it == cache.end()) {
+     Choice choice{-1, {}};
+-    const size_t bucket = bucket_of(key.m, key.n, key.k, key.batches);
+-    const auto& list = device_algos(handle, key.device)[bucket];
++    int heuristic = -1;
++    if (key.dtype != kF32 &&
++        std::any_of(std::begin(kLowp), std::end(kLowp), [&](const LowpRule& r) { return lowp_shape(r, key); })) {
++      hipblasLtMatmulHeuristicResult_t result = {};
++      int returned = 0;
++      if (hipblasLtMatmulAlgoGetHeuristic(handle, desc, a, b, c, d, pref, 1, &result, &returned) ==
++              HIPBLAS_STATUS_SUCCESS &&
++          returned > 0) {
++        heuristic = hipblaslt_ext::getIndexFromAlgo(result.algo);
++      }
++    }
++    const AlgoList list = candidates(handle, key, heuristic);
+     for (size_t i = 0; i < list.size(); ++i) {
+       hipblasLtMatmulAlgo_t trial = list[i].second;
+       size_t ws = 0;
+@@ -396,11 +472,12 @@
+     }
+     if (verbose()) {
+       std::fprintf(stderr,
+-                   "[FRANKEN_BLT_F32] %c%c m%lld n%lld k%lld lda%lld ldb%lld ldc%lld ldd%lld b%lld epilogue %d beta0 %d -> %s %d (bucket %zu, list position %d)\n",
+-                   key.ta, key.tb, (long long)key.m, (long long)key.n, (long long)key.k, (long long)key.lda,
+-                   (long long)key.ldb, (long long)key.ldc, (long long)key.ldd, (long long)key.batches, key.epilogue,
+-                   int(key.beta0), choice.pos < 0 ? "stock heuristic" : "solution",
+-                   choice.pos < 0 ? -1 : list[choice.pos].first, bucket, choice.pos);
++                   "[FRANKEN_BLT] dtype %d %c%c m%lld n%lld k%lld lda%lld ldb%lld ldc%lld ldd%lld b%lld epilogue %d beta0 %d heuristic %d -> %s %d (list position %d of %zu)\n",
++                   int(key.dtype), key.ta, key.tb, (long long)key.m, (long long)key.n, (long long)key.k,
++                   (long long)key.lda, (long long)key.ldb, (long long)key.ldc, (long long)key.ldd,
++                   (long long)key.batches, key.epilogue, int(key.beta0), heuristic,
++                   choice.pos < 0 ? "stock heuristic" : "solution", choice.pos < 0 ? -1 : list[choice.pos].first,
++                   choice.pos, list.size());
+     }
+     it = cache.emplace(key, choice).first;
+   }
+@@ -568,14 +645,19 @@
+   preference.setAttribute(HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, ltworkspace.size);
+ 
+ #ifdef USE_ROCM
+-  if constexpr (std::is_same_v<Dtype, float> && std::is_same_v<C_Dtype, float>) {
+-    if (computeType == HIPBLAS_COMPUTE_32F && franken_blt::enabled()) {
++  constexpr auto franken_dtype = franken_blt::dtype_id<Dtype>();
++  if constexpr (franken_dtype != franken_blt::kNone && std::is_same_v<C_Dtype, Dtype>) {
++    if (computeType == HIPBLAS_COMPUTE_32F && franken_blt::enabled(franken_dtype)) {
+       const bool batched = num_batches > 1;
+-      const franken_blt::Key key{c10::cuda::current_device(), transa, transb, 0, beta == 0, m, n, k, lda, ldb, ldc, ldc,
+-                                 num_batches, batched ? stridea : 0, batched ? strideb : 0, batched ? stridec : 0};
++      const char ta = static_cast<char>(std::toupper(static_cast<unsigned char>(transa)));
++      const char tb = static_cast<char>(std::toupper(static_cast<unsigned char>(transb)));
++      const franken_blt::Key key{c10::cuda::current_device(), franken_dtype, ta, tb, 0, beta == 0, m, n, k, lda, ldb,
++                                 ldc, ldc, num_batches, batched ? stridea : 0, batched ? strideb : 0,
++                                 batched ? stridec : 0};
+       hipblasLtMatmulAlgo_t algo;
+       if (franken_blt::pick(ltHandle, key, computeDesc.descriptor(), alpha_ptr, beta_ptr, Adesc.descriptor(),
+-                            Bdesc.descriptor(), Cdesc.descriptor(), Cdesc.descriptor(), ltworkspace.size, algo) &&
++                            Bdesc.descriptor(), Cdesc.descriptor(), Cdesc.descriptor(), preference.descriptor(),
++                            ltworkspace.size, algo) &&
+           hipblasLtMatmul(ltHandle, computeDesc.descriptor(), alpha_ptr, a, Adesc.descriptor(), b, Bdesc.descriptor(),
+                           beta_ptr, c, Cdesc.descriptor(), c, Cdesc.descriptor(), &algo, ltworkspace.ptr,
+                           ltworkspace.size, stream) == HIPBLAS_STATUS_SUCCESS) {
+@@ -1934,14 +2016,17 @@
+   int returnedResult = 0;
+   hipblasLtHandle_t ltHandle = at::cuda::getCurrentCUDABlasLtHandle();
+ #ifdef USE_ROCM
+-  if constexpr (std::is_same_v<Dtype, float> && std::is_same_v<C_Dtype, float>) {
+-    if (computeType == HIPBLAS_COMPUTE_32F && franken_blt::enabled()) {
+-      const franken_blt::Key key{c10::cuda::current_device(), transpose_mat1 ? 'T' : 'N', transpose_mat2 ? 'T' : 'N',
++  constexpr auto franken_dtype = franken_blt::dtype_id<Dtype>();
++  if constexpr (franken_dtype != franken_blt::kNone && std::is_same_v<C_Dtype, Dtype>) {
++    if (computeType == HIPBLAS_COMPUTE_32F && franken_blt::enabled(franken_dtype)) {
++      const franken_blt::Key key{c10::cuda::current_device(), franken_dtype, transpose_mat1 ? 'T' : 'N',
++                                 transpose_mat2 ? 'T' : 'N',
+                                  static_cast<int>(epilogue), beta_val == 0, m, n, k, mat1_ld, mat2_ld,
+                                  c_ptr ? c_ld : result_ld, result_ld, 1, 0, 0, 0};
+       hipblasLtMatmulAlgo_t algo;
+       if (franken_blt::pick(ltHandle, key, computeDesc.descriptor(), alpha_ptr, beta_ptr, Adesc.descriptor(),
+-                            Bdesc.descriptor(), Cdesc.descriptor(), Ddesc_raw, ltworkspace.size, algo) &&
++                            Bdesc.descriptor(), Cdesc.descriptor(), Ddesc_raw, preference.descriptor(), ltworkspace.size,
++                            algo) &&
+           hipblasLtMatmul(ltHandle, computeDesc.descriptor(), alpha_ptr, mat1_ptr, Adesc.descriptor(), mat2_ptr,
+                           Bdesc.descriptor(), beta_ptr, c_ptr ? c_ptr : result_ptr, Cdesc.descriptor(), result_ptr,
+                           Ddesc_raw, &algo, ltworkspace.ptr, ltworkspace.size, stream) == HIPBLAS_STATUS_SUCCESS) {

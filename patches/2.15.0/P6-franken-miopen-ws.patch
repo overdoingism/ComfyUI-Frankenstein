@@ -1,0 +1,177 @@
+diff --git a/aten/src/ATen/native/miopen/Conv_miopen.cpp b/aten/src/ATen/native/miopen/Conv_miopen.cpp
+index 496c511..2f58159 100644
+--- a/aten/src/ATen/native/miopen/Conv_miopen.cpp
++++ b/aten/src/ATen/native/miopen/Conv_miopen.cpp
+@@ -153,10 +153,13 @@ at::Tensor miopen_convolution_relu(
+ #include <functional>
+ #include <iterator>
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <memory>
+ #include <mutex>
+ #include <stdint.h>
+ #include <unordered_map>
++#include <vector>
+ 
+ #define AT_MIOPEN_MAX_SOLUTIONS 10
+ 
+@@ -293,6 +296,41 @@ struct Workspace {
+   void* data;
+ };
+ 
++// FRANKEN_MIOPEN_WS=1: GetWorkSpaceSize only covers the solver MIOpen would pick
++// without benchmarking (often 0), so Find skips solvers that need workspace
++// (e.g. GemmFwdRest for dilated convs) and does not store the result in find-db.
++// Give Find the largest workspace any listed solution needs, up to kFrankenWsCap.
++constexpr size_t kFrankenWsCap = size_t(256) << 20;
++
++bool frankenMiopenWs() {
++  static const bool on = [] {
++    const char* v = std::getenv("FRANKEN_MIOPEN_WS");
++    return v != nullptr && std::strcmp(v, "1") == 0;
++  }();
++  return on;
++}
++
++size_t maxWorkspaceUnderCap(const std::vector<miopenConvSolution_t>& solutions) {
++  size_t sz = 0;
++  for (const auto& s : solutions) {
++    if (s.workspace_size <= kFrankenWsCap) {
++      sz = std::max(sz, s.workspace_size);
++    }
++  }
++  return sz;
++}
++
++std::unique_ptr<Workspace> findWorkspace(size_t size, size_t wanted) {
++  if (wanted > size) {
++    try {
++      return std::make_unique<Workspace>(wanted);
++    } catch (const std::exception&) {
++      std::ignore = hipGetLastError(); // clear OOM error
++    }
++  }
++  return std::make_unique<Workspace>(size);
++}
++
+ template<typename algo_t>
+ struct algorithm_search {
+ };
+@@ -355,7 +393,7 @@ struct algorithm_search<miopenConvFwdAlgorithm_t> {
+     int perf_count;
+     perf_t perf_results;
+     size_t max_ws_size = getWorkspaceSize(args, DEFAULT_ALGO);
+-    Workspace ws(max_ws_size);
++    auto ws = findWorkspace(max_ws_size, frankenMiopenWs() ? maxSolutionWorkspace(args) : 0);
+     MIOPEN_CHECK(miopenFindConvolutionForwardAlgorithm(
+         args.handle,
+         args.idesc.desc(), args.input.const_data_ptr(),
+@@ -365,12 +403,27 @@ struct algorithm_search<miopenConvFwdAlgorithm_t> {
+         1,        // just return the fastest
+         &perf_count,
+         &perf_results,
+-        ws.data,
+-        ws.size,
++        ws->data,
++        ws->size,
+         benchmark));
+     return perf_results;
+   }
+ 
++  static size_t maxSolutionWorkspace(const ConvolutionArgs& args) {
++    size_t count = 0;
++    MIOPEN_CHECK(miopenConvolutionForwardGetSolutionCount(
++        args.handle, args.wdesc.desc(), args.idesc.desc(), args.cdesc.desc(), args.odesc.desc(), &count));
++    if (count == 0) {
++      return 0;
++    }
++    std::vector<miopenConvSolution_t> solutions(count);
++    MIOPEN_CHECK(miopenConvolutionForwardGetSolution(
++        args.handle, args.wdesc.desc(), args.idesc.desc(), args.cdesc.desc(), args.odesc.desc(),
++        count, &count, solutions.data()));
++    solutions.resize(count);
++    return maxWorkspaceUnderCap(solutions);
++  }
++
+   static miopenConvSolution_t getSolution(const ConvolutionArgs& args, bool force_default) {
+     size_t max_solution_count;
+     size_t solution_count;
+@@ -428,7 +481,7 @@ struct algorithm_search<miopenConvBwdDataAlgorithm_t> {
+     int perf_count;
+     perf_t perf_results;
+     size_t max_ws_size = getWorkspaceSize(args, DEFAULT_ALGO);
+-    Workspace ws(max_ws_size);
++    auto ws = findWorkspace(max_ws_size, frankenMiopenWs() ? maxSolutionWorkspace(args) : 0);
+     MIOPEN_CHECK(miopenFindConvolutionBackwardDataAlgorithm(
+         args.handle,
+         args.odesc.desc(), args.output.const_data_ptr(),
+@@ -438,12 +491,27 @@ struct algorithm_search<miopenConvBwdDataAlgorithm_t> {
+         1,      // just return the fastest
+         &perf_count,
+         &perf_results,
+-        ws.data,
+-        ws.size,
++        ws->data,
++        ws->size,
+         benchmark));
+     return perf_results;
+   }
+ 
++  static size_t maxSolutionWorkspace(const ConvolutionArgs& args) {
++    size_t count = 0;
++    MIOPEN_CHECK(miopenConvolutionBackwardDataGetSolutionCount(
++        args.handle, args.odesc.desc(), args.wdesc.desc(), args.cdesc.desc(), args.idesc.desc(), &count));
++    if (count == 0) {
++      return 0;
++    }
++    std::vector<miopenConvSolution_t> solutions(count);
++    MIOPEN_CHECK(miopenConvolutionBackwardDataGetSolution(
++        args.handle, args.odesc.desc(), args.wdesc.desc(), args.cdesc.desc(), args.idesc.desc(),
++        count, &count, solutions.data()));
++    solutions.resize(count);
++    return maxWorkspaceUnderCap(solutions);
++  }
++
+   static miopenConvSolution_t getSolution(const ConvolutionArgs& args, bool force_default) {
+     size_t max_solution_count;
+     size_t solution_count;
+@@ -501,7 +569,7 @@ struct algorithm_search<miopenConvBwdWeightsAlgorithm_t> {
+     int perf_count;
+     perf_t perf_results;
+     size_t max_ws_size = getWorkspaceSize(args, DEFAULT_ALGO);
+-    Workspace ws(max_ws_size);
++    auto ws = findWorkspace(max_ws_size, frankenMiopenWs() ? maxSolutionWorkspace(args) : 0);
+     MIOPEN_CHECK(miopenFindConvolutionBackwardWeightsAlgorithm(
+         args.handle,
+         args.odesc.desc(), args.output.const_data_ptr(),
+@@ -511,12 +579,27 @@ struct algorithm_search<miopenConvBwdWeightsAlgorithm_t> {
+         1,      // just return the fastest
+         &perf_count,
+         &perf_results,
+-        ws.data,
+-        ws.size,
++        ws->data,
++        ws->size,
+         benchmark));
+     return perf_results;
+   }
+ 
++  static size_t maxSolutionWorkspace(const ConvolutionArgs& args) {
++    size_t count = 0;
++    MIOPEN_CHECK(miopenConvolutionBackwardWeightsGetSolutionCount(
++        args.handle, args.odesc.desc(), args.idesc.desc(), args.cdesc.desc(), args.wdesc.desc(), &count));
++    if (count == 0) {
++      return 0;
++    }
++    std::vector<miopenConvSolution_t> solutions(count);
++    MIOPEN_CHECK(miopenConvolutionBackwardWeightsGetSolution(
++        args.handle, args.odesc.desc(), args.idesc.desc(), args.cdesc.desc(), args.wdesc.desc(),
++        count, &count, solutions.data()));
++    solutions.resize(count);
++    return maxWorkspaceUnderCap(solutions);
++  }
++
+   static miopenConvSolution_t getSolution(const ConvolutionArgs& args, bool force_default) {
+     size_t max_solution_count;
+     size_t solution_count;

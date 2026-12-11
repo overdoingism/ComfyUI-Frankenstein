@@ -1,0 +1,31 @@
+frankenstein-kernels 351b8c89d49cecb66163aa4a4dccfd2a58758d3e (2026-12-09T21:01:43+08:00)
+Copied by tools/vendor.py of frankenstein-kernels. Do not edit here: change frankenstein-kernels,
+commit, and copy again.
+Git blob ids of the copied files (check with: git hash-object <file>):
+
+2d84e96dbf468b0cb02b563fb8422af71b0c5b42  frankenstein_core/__init__.py
+ff68c3d0d4d9a2d70eace9ad837584f2a4f66586  frankenstein_core/adaln.py
+15995327bd409bb55665d5e297dc2b75b62ec960  frankenstein_core/attention.py
+c65b460e3bb3e195d6182e1ae42918caf032ee4a  frankenstein_core/bin/adaln.co
+60c072b9c6f4dfff0f75b877c71710f5aa2e9f67  frankenstein_core/bin/attn_fwd.co
+85a1ac9b6f3b52fbded213c20b3135f548be91d8  frankenstein_core/bin/flush_noop.co
+db53e5344c51aecced5ef051deeda779be6fc436  frankenstein_core/bin/frank_v2.co
+595196cf842aeef58dc17be2078db9157d764e88  frankenstein_core/bin/frank_v2_bf16.co
+aa52f55e2c08f5e6b7c9ea4a284f56efaffa4c5e  frankenstein_core/bin/frank_v2_f16.co
+a577e118732bff43fb47618fabcf10b4a15ed40f  frankenstein_core/bin/frank_v2_i8_bf16.co
+7555ca456102020cbc95db81a1b68536faeccc08  frankenstein_core/bin/frank_v2_i8_f16.co
+7e045f72172ba62d5989e204cd2ec65beef2bf13  frankenstein_core/bin/frank_v2_i8_f32.co
+bfa30153458528b5f8d5bab31e1f8e8695c3fefb  frankenstein_core/bin/gguf_dequant.co
+e02aaa2e3370e1ce78ae7cc1192a2a609bdf48f3  frankenstein_core/bin/linear_quant.co
+9092c5f39c1da98522440b075b2ced4f9e74f7eb  frankenstein_core/bin/nvfp4_dequant.co
+3c9482e24e9d7b856f83a83e46700dc29b43baf8  frankenstein_core/bin/rms_rope.co
+f01e96e1df1c9b8a53f411de24140a27f896ea6a  frankenstein_core/bin/swiglu.co
+1e0f231450ba01037061a1406431bd228284f5fb  frankenstein_core/bin/weight_prep.co
+f03e6ac0568043ec9c5b106953ebe3bfbb0cd72b  frankenstein_core/gguf.py
+b476b75dc343b2aedacbbda840f08bdd213a1236  frankenstein_core/hip.py
+a071e8d0cc89c6a1536dbe5a9c48a1ff19805c82  frankenstein_core/linear.py
+f1c551b44011dacda6ca0042fc22a1dd6d4e069d  frankenstein_core/nvfp4.py
+52ecf0e6c21e00813b075a58352a0879ca5bb142  frankenstein_core/rope.py
+b8944af17cf6c8b02f457ce36b43e47f4f403905  frankenstein_core/swiglu.py
+c9c8d1db844899ad8a4f7895ad6bd0a156743eda  frankenstein_core/weight.py
+917d4ce1642890d9773c1e612603c40cbdfd1e46  third_party/frankenstein-wmma/LICENSE
