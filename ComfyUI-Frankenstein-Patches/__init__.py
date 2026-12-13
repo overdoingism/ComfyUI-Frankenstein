@@ -27,6 +27,7 @@
 #   環境變數 FRANKEN_MODEL_MOVE=0 可以關掉（載入時讀一次）。
 #   2026-12-10：卸下的大模型放在一大塊 pinned 主記憶體（兩個方向都比較快；GPU 上沒被改過的權重卸載時不用複製）。
 #   位元組不變，CPU 那份變成 pinned；pinned 的那塊在模型回到 GPU 時也留著。環境變數 FRANKEN_MODEL_PIN=0 關掉這部分。
+#   2026-12-12：要新配的主記憶體會讓可用量低於餘量（ComfyUI 的 RAM 餘量 --cache-ram，夾在 6～9.6 GB）時，那次不 pin、也不預先觸碰。
 # - 文字編碼器的顯存（frankenstein_comfy/te_stream.py，2026-12-05）：E＝為 MiniMax H3 文字編碼器的編碼預留顯存（依 token
 #   與參考圖估計）；S＝載入文字編碼器時保住常駐的擴散模型、先卸閒著的模型，放不下的權重照 ComfyUI 原本的部分載入逐層搬。
 #   數值不變。E 預設開、S 預設關；環境變數 FRANKEN_TE_ESTIMATE=0 關 E、
@@ -40,6 +41,14 @@
 # - MiniMax H3 的 adaLN（frankenstein_comfy/adaln.py，2026-12-09）：DiT 區塊的 RMSNorm＋調變（scale、shift）與閘門殘差
 #   改成三個 kernel（frankenstein_core/adaln.py），調變向量不再逐段轉型、讀寫少幾趟，結果逐位元相同，所以預設開。
 #   ComfyUI 的 DiTBlock.forward 等原始碼和寫的時候不同就不裝。環境變數 FRANKEN_ADALN=0 不裝（載入時讀一次）。
+# - MiniMax H3 的稀疏注意力分段算 qkv 時 GGUF 的權重只準備一次（frankenstein_comfy/sparse_reuse.py，2026-12-12）：
+#   ComfyUI 的「Model Sparse Attention」節點把 qkv 的投影分成每 4096 列一段，GGUF 的 Linear 每段都反量化（＋LoRA）；
+#   包住 h3_sparse_attention，各段共用一次準備好的權重（ComfyUI-Frankenstein-GGUF 的範圍），結果逐位元相同，所以預設開。
+#   ComfyUI 的 h3_sparse_attention 原始碼和寫的時候不同就不裝。環境變數 FRANKEN_SPARSE_REUSE=0 不裝（載入時讀一次）。
+# - MiniMax H3 影片 VAE 解碼的影格非同步搬回主記憶體（frankenstein_comfy/vae_out.py，2026-12-14）：每個時間區段解完的
+#   影格原本同步複製進主記憶體的輸出 buffer（GPU 等著）；改成先非同步複製到 pinned 的暫存、GPU 算下一段時在 CPU 上搬，
+#   結果逐位元相同，所以預設開。ComfyUI 的 decode_temporal 原始碼和寫的時候不同就不裝。
+#   環境變數 FRANKEN_VAE_ASYNC_OUT=0 不裝（載入時讀一次）。
 # 節點：
 # - 「Frankenstein: VACE always computed (A/B)」：量測用，接了它的模型在取樣時照算 VACE 區塊（ComfyUI 原本的路徑）。
 # - 「Frankenstein: attention kernel」：接了它的模型照節點的設定（kernel＝off：強制用 PyTorch；amd_ck_int8：AMD 的 INT8
@@ -51,9 +60,11 @@ from .frankenstein_comfy import adaln
 from .frankenstein_comfy import attn_kernel
 from .frankenstein_comfy import model_move
 from .frankenstein_comfy import sigma_cpu
+from .frankenstein_comfy import sparse_reuse
 from .frankenstein_comfy import swiglu
 from .frankenstein_comfy import te_stream
 from .frankenstein_comfy import vace_skip
+from .frankenstein_comfy import vae_out
 from .frankenstein_comfy import vram_budget
 
 NODE_CLASS_MAPPINGS = {}
@@ -72,6 +83,8 @@ TE_STREAM = os.environ.get("FRANKEN_TE_STREAM", "0") == "1"        # 預設關
 SIGMA_CPU = os.environ.get("FRANKEN_SIGMA_CPU", "1") != "0"        # 預設開（2026-12-09；改第二次起的數值）
 SWIGLU = os.environ.get("FRANKEN_SWIGLU", "1") != "0"              # 預設開（逐位元相同）
 ADALN = os.environ.get("FRANKEN_ADALN", "1") != "0"                # 預設開（逐位元相同）
+SPARSE_REUSE = os.environ.get("FRANKEN_SPARSE_REUSE", "1") != "0"  # 預設開（逐位元相同）
+VAE_ASYNC_OUT = os.environ.get("FRANKEN_VAE_ASYNC_OUT", "1") != "0"  # 預設開（逐位元相同）
 
 
 class FrankenVaceCompute:
@@ -201,6 +214,18 @@ if ADALN:
             logging.info("[Frankenstein] adaLN kernels not installed: %s", adaln._STATE["reason"])
     except Exception:
         logging.exception("[Frankenstein] adaLN kernels install failed")
+if SPARSE_REUSE:
+    try:
+        if not sparse_reuse.install():
+            logging.info("[Frankenstein] sparse attention weight reuse not installed: %s", sparse_reuse._STATE["reason"])
+    except Exception:
+        logging.exception("[Frankenstein] sparse attention weight reuse install failed")
+if VAE_ASYNC_OUT:
+    try:
+        if not vae_out.install():
+            logging.info("[Frankenstein] H3 video VAE async output not installed: %s", vae_out._STATE["reason"])
+    except Exception:
+        logging.exception("[Frankenstein] H3 video VAE async output install failed")
 try:
     swiglu.register(SWIGLU)            # 控制面的區段（只有狀態）
 except Exception:
@@ -209,6 +234,14 @@ try:
     adaln.register(ADALN)              # 控制面的區段（只有狀態）
 except Exception:
     logging.exception("[Frankenstein] cannot register the adaLN section")
+try:
+    sparse_reuse.register(SPARSE_REUSE)   # 控制面的區段（只有狀態）
+except Exception:
+    logging.exception("[Frankenstein] cannot register the sparse attention weight reuse section")
+try:
+    vae_out.register(VAE_ASYNC_OUT)    # 控制面的區段（只有狀態）
+except Exception:
+    logging.exception("[Frankenstein] cannot register the H3 video VAE async output section")
 try:
     sigma_cpu.register(SIGMA_CPU)      # 控制面的區段（只有狀態）
 except Exception:

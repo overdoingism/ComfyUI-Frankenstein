@@ -2,7 +2,7 @@
 
 > 本文件與本 repo 的程式由 Claude（AI）撰寫。
 
-給 **AMD Radeon AI PRO R9700（gfx1201，RDNA4）／Windows／ROCm** 上的 ComfyUI 用的 **ComfyUI 本體的補丁**：Wan VACE 的跳過；注意力改走自寫的 kernel（預設開）；Windows 上卸載模型時的顯存預算與主記憶體的預先觸碰、卸下的大模型放在 pinned 主記憶體；載入文字編碼器時為編碼預留顯存（MiniMax H3）；sigma 一律在 CPU 上算（預設開）；SwiGLU 一趟算完（預設開）；MiniMax H3 的 adaLN 合成 kernel（預設開）。
+給 **AMD Radeon AI PRO R9700（gfx1201，RDNA4）／Windows／ROCm** 上的 ComfyUI 用的 **ComfyUI 本體的補丁**：Wan VACE 的跳過；注意力改走自寫的 kernel（預設開）；Windows 上卸載模型時的顯存預算與主記憶體的預先觸碰、卸下的大模型放在 pinned 主記憶體；載入文字編碼器時為編碼預留顯存（MiniMax H3）；sigma 一律在 CPU 上算（預設開）；SwiGLU 一趟算完（預設開）；MiniMax H3 的 adaLN 合成 kernel（預設開）；MiniMax H3 的稀疏注意力分段算 qkv 時 GGUF 的權重只準備一次（預設開）。
 
 這些程式 patch ComfyUI（GPL-3.0），所以本 repo 和 ComfyUI 用同一個授權：**GPL-3.0-only**。2026-12-07 從 ComfyUI-Frankenstein 拆出來；控制面（`/frankenstein/` 的網頁與 HTTP API、側邊欄）與預先載入留在 ComfyUI-Frankenstein（Apache-2.0）。
 
@@ -33,13 +33,14 @@
 | sigma 一律在 CPU 上算：程序裡第一次跑（模型在 CPU）和之後（模型在 GPU）用同一組 sigma | 第一次和不裝時相同；第二次起改成和第一次相同（`normal`、`sgm_uniform` 排程會變） | 開（2026-12-09 起） |
 | SwiGLU 一趟算完：`comfy.ops` 的 SwiGLU（MiniMax H3 的 DiT 與影片 VAE）改成一個 kernel | 和原本**逐位元相同** | 開 |
 | MiniMax H3 的 adaLN：DiT 區塊的 RMSNorm＋調變與閘門殘差改成三個 kernel | 和原本**逐位元相同** | 開 |
+| MiniMax H3 的稀疏注意力（ComfyUI 的「Model Sparse Attention」節點）分段算 qkv 時，GGUF 的權重只準備一次 | 和原本**逐位元相同** | 開 |
 
 控制面的區段（都由本插件註冊）：
 
 | 區段 | 設定 |
 |---|---|
 | `attention` | `kernel`（off／on／amd_ck_int8，預設 on；amd_ck_int8＝AMD 的 INT8 注意力，有損）、`head_dim_64`（off／on）、`cross_attention`（off／on），範圍的兩個預設 off；`p_precision`（f16／f16_offset／bf16_trunc，預設 f16_offset） |
-| `swiglu`、`adaln`、`vram_budget`、`model_move`、`te_stream`、`sigma_cpu`、`wan_vace` | （只有狀態） |
+| `swiglu`、`adaln`、`sparse_reuse`、`vae_out`、`vram_budget`、`model_move`、`te_stream`、`sigma_cpu`、`wan_vace` | （只有狀態） |
 
 ### Wan VACE：strength 0 時跳過 VACE 區塊
 
@@ -122,6 +123,7 @@ ComfyUI 在 AMD 上的注意力（`attention_pytorch`）每次呼叫 `comfy.ops.
 ComfyUI 決定要卸載多少模型時看 `get_free_memory`，也就是 `torch.cuda.mem_get_info` 的 free 加上 PyTorch 快取裡沒在用的量。Windows 的 HIP（PAL 後端）把釋放的記憶體留在自己的資源快取（預設最多顯存的 1/8），`hipMemGetInfo` 把它算成空閒，WDDM 卻仍算在這個程序的用量上；它也不扣同一張卡上其他程序用掉的量。ComfyUI 因此卸得不夠，算到一半顯存被 WDDM 換頁到系統記憶體。
 
 - 只在 `comfy.model_management.free_memory` 執行期間，裝置的空閒顯存改成 min(HIP 的 free, DXGI 的 Budget − CurrentUsage)，PyTorch 快取的部分照舊。其他呼叫（取樣的分批、VAE 的分塊、載入時能放多少）不變。
+- 讀哪一張卡的預算：ComfyUI 用的裝置在 PyTorch 裡的 PCI 位址（`pci_bus_id`、`pci_device_id`），和每個 AMD 配接器的 PCI 位址（由 LUID 經 `D3DKMTQueryAdapterInfo` 取得）相同的那個。對不到時才用顯存大小（差 10% 以內），而且這樣的配接器只能有一個；分不出來（例如兩張同型號的卡又對不到 PCI 位址）就不裝。
 - 環境變數 `FRANKEN_VRAM_BUDGET=0` 關掉。控制面區段 `vram_budget` 只有狀態。
 - 實測（MiniMax H3，只換提示詞）：文字編碼不再換頁，文字編碼節點 19.8 → 10.7 s。
 
@@ -149,6 +151,15 @@ ComfyUI 卸載模型是 `Module.to("cpu")`：每個權重新配置一塊一般�
 - 單獨量（300 個 13 MB，3.9 GB）：第一次卸載 0.8～1.4 s（含配置與註冊）、之後載入 0.31 s（12 GB/s；原本約 0.7 s）、沒改過的卸載約 0 s。
 - MiniMax H3 的 image-to-video（608×800×73）連續換提示詞：pinned 的總量 21.7 GB（文字編碼器 14.6 GB、影片 VAE 4.8 GB、聲音 VAE 0.5 GB、DiT 部分卸載的模組 1.75 GB），ComfyUI 的私有記憶體和關掉時差不多（約 28 GB 對 27 GB），working set 多約 7 GB（pinned 的部分一直留在實體記憶體）。和只有大模型放 pinned 的時候（文字編碼器每次卸載仍複製、DiT 部分卸載與小的 tensor 照原本）比，同一時段換一次提示詞再快 3.8～5.2 s（例：64.8 → 59.6 s）；輸出逐位元相同。
 - 環境變數 `FRANKEN_MODEL_PIN=0` 關掉這部分（只留預先觸碰）。控制面的 `model_move` 區段顯示 pinned 的量。
+
+#### 主記憶體不夠時（2026-12-12）
+
+- 要新配主記憶體之前（新的 pinned 塊、預先觸碰的目的地），先看可用的主記憶體：配完之後會低於餘量，這次就不 pin、也不預先觸碰，照 ComfyUI 原本的 `.to("cpu")`。
+- 餘量：ComfyUI 的 RAM 餘量（`--cache-ram` 的第一個值，預設主記憶體的 10%、夾在 2～10 GB；可用量低於它時 ComfyUI 開始丟快取裡的模型），再夾在 6～9.6 GB：主記憶體小的機器（32 GB 時 ComfyUI 的餘量只有 3.2 GB）至少留 6 GB，大的至多留 9.6 GB。
+- 已經有 slot 的照舊（沒改過的交回、改過的複製回去）：不用新的記憶體。
+- 起因：可用的主記憶體只剩幾 GB 時，預先觸碰要等 Windows 換頁騰出實體頁（實測 4.85 GB 57 s，平常 14.6 GB 約 1 s），pinned 又讓這塊不能再被換出去。
+- 可用的主記憶體：Windows 用 `GlobalMemoryStatusEx`（和 psutil 的 `available` 相同，一次約 1 µs；psutil 7.2 在 Windows 一次約 10 ms），其他平台用 ComfyUI 的 `virtual_memory_available`（另外看 cgroup 的上限）。
+- 位元組不變。控制面的 `model_move` 區段顯示不夠的次數與那些搬移的量。
 
 ### 文字編碼器的顯存
 
@@ -182,6 +193,28 @@ ComfyUI 的 `comfy.ldm.minimax.model.DiTBlock.forward` 每層做兩次 `RMSNorm`
 - 預設開；環境變數 `FRANKEN_ADALN=0` 不裝。控制面區段 `adaln` 只有狀態（全部走 kernel 的區塊數、有一步走原本函式的區塊數與原因）。
 
 實測（R9700，MiniMax H3 768×1344×124 的一層，微基準）：norm1＋調變 4.0 → 1.4 ms、閘門＋norm2＋調變 6.0 → 2.9 ms、閘門 2.05 → 2.04 ms。
+
+### MiniMax H3 的稀疏注意力：GGUF 的 qkv 權重只準備一次（預設開）
+
+ComfyUI 的「Model Sparse Attention」節點（`comfy_extras/nodes_sparse_attention.py`，v0.48.0 起）在 MiniMax H3 上把 qkv 的投影分成每 4096 列一段（`PRODUCER_CHUNK`），每段呼叫一次 `attn.qkv_proj`，直接寫進 comfy-kitchen 稀疏注意力 kernel 的 int8 載體。GGUF 的 Linear 每次呼叫都反量化（＋LoRA），所以 768×1344×124（37,823 列）每個區塊要準備 10 次。
+
+- 包住 `h3_sparse_attention`：`qkv_proj` 的類別有 `franken_weight_reuse`（ComfyUI-Frankenstein-GGUF 的 GGUF Linear）時，執行期間開它的範圍，各段共用一次準備好的權重（同一個 tensor），結果**逐位元相同**。權重不是 GGUF 時照原本。
+- 多佔的顯存：準備好的 qkv 權重（H3 的 bf16 約 0.23 GB）留到函式結束；稀疏的路徑本來就不建完整的 Q、K、V（bf16 約 1.6 GB）。
+- ComfyUI 以檔案路徑當名稱把 `comfy_extras` 的模組放進 `sys.modules`；載入時找出定義 `h3_sparse_attention` 的模組，比對它的原始碼（去掉註解與空白），和認得的版本（v0.48.0）不同就不裝。節點的區塊替換在執行時才從模組取這個函式，所以換掉模組的屬性就生效。
+- 預設開；環境變數 `FRANKEN_SPARSE_REUSE=0` 不裝。控制面區段 `sparse_reuse` 只有狀態（開了範圍與沒開的呼叫次數）。
+
+實測（R9700，MiniMax H3 Q5_1＋LoRA，768×1344×124、8 步，spark-attn 保留 20%）：全程稀疏時每步 22.34 → 19.93 s（−10.8%）；前 2 步不稀疏時第 1～7 步合計 170.6 → 155.5 s（−8.9%）。影格與音訊和不裝時逐位元相同。
+
+### MiniMax H3 影片 VAE：解碼的影格非同步搬回主記憶體（預設開）
+
+ComfyUI 的 MiniMax H3 影片 VAE（`comfy/ldm/minimax/vae.py` 的 `MiniMaxH3VideoVAE.decode_temporal`）分時間區段解碼，每段解完就把 f32 的影格寫進主記憶體裡的輸出 buffer（864×480 一段 17 格約 85 MB）。這是同步的複製：CPU 等它做完才排下一段的 kernel，GPU 在複製與 CPU 排下一段的這段時間閒著。
+
+- 換掉 `decode_temporal`（它的複本，只改寫影格的那一步）：輸出 buffer 在主記憶體時，每段先非同步複製到 pinned 的暫存（兩塊輪流用）、記一個 event、flush（Windows 的 PAL 後端才做），接著就去排下一段；暫存要再用、或解碼結束時才等那個 event，在 CPU 上把暫存搬進輸出 buffer。影格**逐位元相同**。
+- 多用的主記憶體是兩塊 pinned 暫存（一段的大小，864×480 約 170 MB），解碼結束就放掉。輸出 buffer 在 GPU 上、或配不到 pinned 記憶體時照原本。解碼中途出錯時等 GPU 做完再丟出例外。
+- 載入時比對 `decode_temporal` 的原始碼（去掉註解與空白），和認得的版本（v0.48.0）不同就不裝。
+- 預設開；環境變數 `FRANKEN_VAE_ASYNC_OUT=0` 不裝。控制面區段 `vae_out` 只有狀態（解碼的次數、非同步與同步搬的段數）。
+
+實測（R9700，MiniMax H3 864×480×243，取樣 1 步，每種設定一個 session，量第二次）：VAE 解碼 22.69 → 21.29 s（−6.2%；同時打開了 ComfyUI-Frankenstein-Kitchen 的 RMSNorm＋RoPE 向量版，微基準估其中約 0.5 s），影片逐位元相同。
 
 ### sigma 一律在 CPU 上算（預設開）
 
@@ -218,7 +251,7 @@ ComfyUI 的 KSampler 在取樣前用模型身上的 `model_sampling` 算 sigma�
 ## 安裝與設定
 
 - 放進 ComfyUI 的 `custom_nodes`。
-- 環境變數（載入時讀一次）：`FRANKEN_VACE_SKIP=0` 關掉 Wan VACE 的跳過；`FRANKEN_ATTN=0` 不裝注意力的轉接；`FRANKEN_VRAM_BUDGET=0` 關掉顯存預算；`FRANKEN_MODEL_MOVE=0` 關掉卸載模型的預先觸碰（連同 pinned）；`FRANKEN_MODEL_PIN=0` 只關掉 pinned；`FRANKEN_TE_ESTIMATE=0` 關掉文字編碼器的記憶體估計；`FRANKEN_TE_STREAM=1` 打開文字編碼器的串流；`FRANKEN_SIGMA_CPU=0` 關掉 sigma 一律在 CPU 上算；`FRANKEN_SWIGLU=0` 不裝 SwiGLU 的 kernel；`FRANKEN_ADALN=0` 不裝 adaLN 的 kernel。
+- 環境變數（載入時讀一次）：`FRANKEN_VACE_SKIP=0` 關掉 Wan VACE 的跳過；`FRANKEN_ATTN=0` 不裝注意力的轉接；`FRANKEN_VRAM_BUDGET=0` 關掉顯存預算；`FRANKEN_MODEL_MOVE=0` 關掉卸載模型的預先觸碰（連同 pinned）；`FRANKEN_MODEL_PIN=0` 只關掉 pinned；`FRANKEN_TE_ESTIMATE=0` 關掉文字編碼器的記憶體估計；`FRANKEN_TE_STREAM=1` 打開文字編碼器的串流；`FRANKEN_SIGMA_CPU=0` 關掉 sigma 一律在 CPU 上算；`FRANKEN_SWIGLU=0` 不裝 SwiGLU 的 kernel；`FRANKEN_ADALN=0` 不裝 adaLN 的 kernel；`FRANKEN_SPARSE_REUSE=0` 不裝稀疏注意力的權重重用；`FRANKEN_VAE_ASYNC_OUT=0` 不裝影片 VAE 的非同步搬回。
 - 節點：
   - 「Frankenstein: VACE always computed (A/B)」：量測用，接了它的模型在取樣時照算 Wan 的 VACE 區塊。
   - 「Frankenstein: attention kernel」：接了它的模型照節點的設定（`kernel`＝off：強制用 PyTorch；`amd_ck_int8`：AMD 的 INT8 注意力；範圍的選項）；沒接的照預設（長的自注意力走自寫的 kernel）。
@@ -235,24 +268,28 @@ python -B tests\test_model_move.py [--bench]
 python -B tests\test_sigma_cpu.py --comfy <ComfyUI 的目錄>
 python -B tests\test_swiglu.py --comfy <ComfyUI 的目錄>
 python -B tests\test_adaln.py --comfy <ComfyUI 的目錄>
+python -B tests\test_sparse_reuse.py --comfy <ComfyUI 的目錄>
+python -B tests\test_vae_out.py --comfy <ComfyUI 的目錄>
 ```
 
 - `test_vace.py`：CPU 上的小模型，跳過和照算逐位元相同。
 - `test_attn.py`：注意力的轉接（什麼時候走 kernel、什麼時候照原本的函式，`amd_ck_int8` 時改呼叫 AMD 的 INT8 注意力）、計數器、全域設定插入節點、區段的欄位；不用 GPU。kernel 本身的正確性在 frankenstein-kernels 的 `tests/test_attention.py`；區段經過控制面的行為在 ComfyUI-Frankenstein 的 `tests/test_control.py`。
 - `test_attn_amd.py`（GPU，`--comfy <ComfyUI 的目錄>`）：`amd_ck_int8` 在範圍內的呼叫和 ComfyUI 的 `attention_comfy_kitchen_int8`（`--use-ck-attention` 用的函式）逐位元相同（Wan、MiniMax H3 的排列，bf16／f16，交叉注意力、head dim 64），範圍外照原本的函式。
-- `test_vram_budget.py`：只在 `free_memory` 期間改空閒顯存、其他時候不變；不用 GPU（有 DXGI 時印出讀到的數字）。
+- `test_vram_budget.py`：只在 `free_memory` 期間改空閒顯存、其他時候不變；配接器的選法（PCI 位址、顯存大小、分不出來時不裝）；不用 GPU（有 DXGI 時印出對到的配接器與讀到的數字）。
 - `test_te_stream.py`：估計式、什麼時候保住擴散模型、載入期間的設定與結束後的還原、兩個都關時和原本相同；用假的 `model_management`，不用 GPU、不用 ComfyUI。
-- `test_model_move.py`：卸載期間的 GPU→CPU 和原本的 `t.to("cpu")` 逐位元、外觀相同（各種 dtype、大小、參數寫法、Module.to、kitchen 的 `QuantizedTensor`），範圍外完全是原本的；pinned：卸載、載入逐位元相同，沒改過的不複製、改過的複製，每次換新參數物件時用回同一個 slot，inference mode 裡依 `backup` 決定，各自的 storage，模型丟掉後釋放；kitchen 的 `QuantizedTensor`（detach 時的別名、載入後記下內部 tensor、範圍裡其他的 clone 照樣複製）、只在 Python 層的子類別（GGMLTensor 的寫法：類別與屬性不變、部分卸載每個模組一小塊、套 LoRA 的路徑）；要 GPU。`--bench` 量整個模組的卸載與 pinned 的搬移。
+- `test_model_move.py`：卸載期間的 GPU→CPU 和原本的 `t.to("cpu")` 逐位元、外觀相同（各種 dtype、大小、參數寫法、Module.to、kitchen 的 `QuantizedTensor`），範圍外完全是原本的；pinned：卸載、載入逐位元相同，沒改過的不複製、改過的複製，每次換新參數物件時用回同一個 slot，inference mode 裡依 `backup` 決定，各自的 storage，模型丟掉後釋放；kitchen 的 `QuantizedTensor`（detach 時的別名、載入後記下內部 tensor、範圍裡其他的 clone 照樣複製）、只在 Python 層的子類別（GGMLTensor 的寫法：類別與屬性不變、部分卸載每個模組一小塊、套 LoRA 的路徑）；主記憶體不夠時（可用量換成假的值）新的模型不 pin、不預先觸碰、和原本的 `.to("cpu")` 相同，已有的 slot 照舊，餘量照 ComfyUI 的設定、夾在 6～9.6 GB；要 GPU。`--bench` 量整個模組的卸載與 pinned 的搬移。
 - `test_sigma_cpu.py`：ComfyUI 的幾種 `model_sampling`（SDXL、SD1.5、SD3、Flux、SVD、Stable Cascade）放在 GPU 上，換掉後的 `calculate_sigmas` 在所有內建排程都和放在 CPU 上時原本的結果逐位元相同；原本的子模組留在 GPU、內容不變；KSampler、BasicScheduler 經過它；已經在 CPU 上時原樣呼叫；要 GPU（顯存只用幾 KB）。
 - `test_swiglu.py`：裝上後 `comfy.ops` 的 SwiGLU（DiT、VAE 的形狀，bf16／f16）走 kernel、和原本逐位元相同；CPU、f32、不連續、寬度不合、需要梯度的輸入照原本的函式（梯度照常）；`uninstall()` 還原；要 GPU。kernel 本身的逐位元比對在 frankenstein-kernels 的 `tests/test_swiglu.py`。
 - `test_adaln.py`：裝上後 MiniMax H3 的 `DiTBlock` 和原本逐位元相同（調變向量 f32 與 bf16、寬度 512 與 5376、3 段）；segment 的 row 是 tensor、f16 的 x 走原本的路徑（結果相同）；ComfyUI 的原始碼不同時不裝；`uninstall()` 還原；要 GPU。kernel 本身的逐位元比對在 frankenstein-kernels 的 `tests/test_adaln.py`。
+- `test_sparse_reuse.py`：認得的 ComfyUI 版本才裝；換掉模組的 `h3_sparse_attention` 後節點的區塊替換會用到它；`qkv_proj` 的類別有 `franken_weight_reuse` 時開一次範圍（例外時也會關），沒有時照原本；原始碼不同時不裝；`uninstall()` 還原。不跑 kernel，但要能 import ComfyUI 與 comfy-kitchen。逐位元相同的檢查是實機的工作流（上面的實測）。
+- `test_vae_out.py`：認得的 ComfyUI 版本才裝；用 ComfyUI 的 `MiniMaxH3VideoVAE`（不載入權重）加一個在 GPU 上故意算慢的假解碼器，換掉的 `decode_temporal` 和原本的輸出逐位元相同（時間切段的各種長度、有沒有 `token_drop`、batch 1／2），輸出 buffer 沒有留下沒寫到的格；輸出 buffer 在 GPU 時照原本；解碼中途出錯時照樣丟出例外、之後再解碼照常；原始碼不同時不裝；`uninstall()` 還原；要 GPU。實機的檢查是 H3 的工作流（上面的實測）。
 
 ## 目錄
 
 | 路徑 | 內容 |
 |---|---|
 | `__init__.py` | ComfyUI 的進入點：安裝補丁、註冊節點與控制面的區段 |
-| `frankenstein_comfy/` | `vace_skip.py`（Wan VACE 的跳過）、`attn_kernel.py`（注意力的轉接、節點的 wrapper、它的區段）、`vram_budget.py`（顯存預算）、`model_move.py`（卸載模型的預先觸碰、pinned 主記憶體）、`te_stream.py`（文字編碼器的顯存）、`sigma_cpu.py`（sigma 一律在 CPU 上算）、`swiglu.py`（SwiGLU 一趟算完）、`adaln.py`（MiniMax H3 的 adaLN）、`control.py`（向控制面註冊區段用的登記處與插入節點的工具） |
+| `frankenstein_comfy/` | `vace_skip.py`（Wan VACE 的跳過）、`attn_kernel.py`（注意力的轉接、節點的 wrapper、它的區段）、`vram_budget.py`（顯存預算）、`model_move.py`（卸載模型的預先觸碰、pinned 主記憶體）、`te_stream.py`（文字編碼器的顯存）、`sigma_cpu.py`（sigma 一律在 CPU 上算）、`swiglu.py`（SwiGLU 一趟算完）、`adaln.py`（MiniMax H3 的 adaLN）、`sparse_reuse.py`（MiniMax H3 稀疏注意力的權重重用）、`vae_out.py`（MiniMax H3 影片 VAE 的非同步搬回）、`control.py`（向控制面註冊區段用的登記處與插入節點的工具） |
 | `frankenstein_core/` | frankenstein-kernels 的複本（`VENDOR.txt` 記錄來源 commit；不要直接改） |
 | `third_party/` | 複本裡第三方檔案的授權 |
 | `LICENSES/` | `Apache-2.0.txt`：`frankenstein_core/` 的授權全文 |

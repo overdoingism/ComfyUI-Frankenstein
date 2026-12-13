@@ -49,6 +49,11 @@
 #   - 上限：pinned 的總量不超過主記憶體的 PIN_CAP_FRAC；超過、註冊失敗照上面原本的做法。
 #   - 結果的位元組、形狀、型別都和原本相同；不同的是 CPU 那份是 pinned（is_pinned() 為 True）。
 #   開關：FRANKEN_MODEL_PIN=0 關（載入時讀一次）。
+#
+# 主記憶體不夠時（2026-12-12）：要新配主記憶體之前（新的 pinned 塊、預先觸碰的目的地），看可用的主記憶體；配完之後低於
+#   餘量就這次不 pin、也不預先觸碰，照 ComfyUI 原本的 .to("cpu")。餘量是 ComfyUI 的 RAM 餘量（--cache-ram 的第一個值，預設
+#   主記憶體的 10%、夾在 2～10 GB；低於它時 ComfyUI 開始丟快取裡的模型），再夾在 6～9.6 GB（主記憶體小的機器至少留 6 GB）。已經有 slot 的（沒改過的交回、改過的複製回去）照舊：不用新的記憶體。
+#   可用的主記憶體在吃緊時，預先觸碰要等 Windows 換頁騰出實體頁（4.85 GB 57 s），pinned 又讓那塊不能再被換出去。
 import bisect
 import ctypes
 import logging
@@ -68,6 +73,8 @@ PIN_MIN_PART = 4 << 20       # 部分卸載（ModelPatcher.partially_unload，�
 PIN_ALIGN = 4096
 SMALL_ALIGN = 256            # 小於 MIN_BYTES 的 slot 的對齊
 PIN_CAP_FRAC = 0.35          # pinned 的總量不超過主記憶體的這個比例
+HEADROOM_MIN = 6 << 30       # 新配主記憶體之後至少要留下的可用量（ComfyUI 的餘量比這小時用這個：32 GB 的機器它只有 3.2 GB）
+HEADROOM_MAX = int(9.6 * (1 << 30))   # 至多留這麼多（ComfyUI 的餘量比這大時用這個）
 
 _tl = threading.local()
 _lock = threading.Lock()
@@ -78,7 +85,7 @@ _STATE = {"installed": False, "reason": "not installed", "workers": 0,
           "pin": False, "pin_cap": 0, "pin_bytes": 0, "pin_blocks": 0, "pin_blocks_total": 0, "pin_register_s": 0.0,
           "pin_failed": 0, "pin_reuse_n": 0, "pin_reuse_bytes": 0, "pin_copy_n": 0, "pin_copy_bytes": 0, "pin_copy_s": 0.0,
           "pin_load_n": 0, "pin_load_bytes": 0, "pin_alias_n": 0, "pin_alias_bytes": 0, "pin_clone_n": 0,
-          "pin_record_n": 0}
+          "pin_record_n": 0, "ram_total": 0, "short_n": 0, "short_bytes": 0, "short_last": None}
 _PMAP = {}                   # id(下次卸載時會看到的 tensor) → (weakref, 該 slot 的 CPU tensor, GPU 位址, 版本計數)
 _BLOCKS = []                 # (位址, 大小)：註冊成 pinned 的大塊
 _SLOTS = {}                  # (id(模組), 參數名稱, 內部欄位) → (模組的 weakref, slot 的 uint8 tensor)
@@ -165,6 +172,76 @@ def _finish(u8, futs):
 
 def prefault(u8):
     _finish(u8, _submit(u8))
+
+
+class _MSEX(ctypes.Structure):                         # MEMORYSTATUSEX
+    _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32), ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64), ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64), ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64), ("ullAvailExtendedVirtual", ctypes.c_uint64)]
+
+
+_GMS = {"fn": None}
+
+
+def _avail():
+    """可用的主記憶體（位元組）；量不到時 None。
+    Windows：GlobalMemoryStatusEx 的 ullAvailPhys（和 psutil 的 available 相同；psutil 7.2 在 Windows 一次約 10 ms，這個約 1 µs）。
+    其他：ComfyUI 的 virtual_memory_available（psutil，另外看 cgroup 的上限）。"""
+    if sys.platform == "win32":
+        try:
+            if _GMS["fn"] is None:
+                fn = ctypes.WinDLL("kernel32", use_last_error=True).GlobalMemoryStatusEx
+                fn.argtypes = [ctypes.c_void_p]
+                fn.restype = ctypes.c_int
+                _GMS["fn"] = fn
+            m = _MSEX()
+            m.dwLength = ctypes.sizeof(_MSEX)
+            return int(m.ullAvailPhys) if _GMS["fn"](ctypes.byref(m)) else None
+        except Exception:
+            return None
+    try:
+        import comfy.system_memory as sm
+        return int(sm.virtual_memory_available())
+    except Exception:
+        try:
+            import psutil
+            return int(psutil.virtual_memory().available)
+        except Exception:
+            return None
+
+
+def _headroom():
+    """配完之後要留下的可用主記憶體：ComfyUI 的 RAM 餘量，夾在 HEADROOM_MIN～HEADROOM_MAX。
+    ComfyUI 的餘量是 comfy.memory_management.RAM_CACHE_HEADROOM（每個 prompt 開始時由 --cache-ram 的第一個值設定）；還沒設
+    （第一個 prompt 之前、沒用 RAM pressure 快取）時照 ComfyUI 的預設：主記憶體的 10%，夾在 2～10 GB。"""
+    try:
+        import comfy.memory_management as cmm
+        h = int(getattr(cmm, "RAM_CACHE_HEADROOM", 0) or 0)
+    except Exception:
+        h = 0
+    if h <= 0:
+        h = int(min(10 * GB, max(2 * GB, _STATE["ram_total"] * 0.10)))
+    return min(HEADROOM_MAX, max(HEADROOM_MIN, h))
+
+
+def _ram_ok(need, log=False):
+    """要新配 need 位元組的主記憶體：配完之後可用的還至少有餘量（_headroom）→ True；量不到時 True（照現在的做法）。
+    log：不夠時記一行（大的 info、部分卸載那種小的 debug）。"""
+    a = _avail()
+    if a is None:
+        return True
+    h = _headroom()
+    if a - need >= h:
+        return True
+    _STATE["short_n"] += 1
+    _STATE["short_bytes"] += need
+    _STATE["short_last"] = {"avail_gb": round(a / GB, 2), "need_gb": round(need / GB, 3), "headroom_gb": round(h / GB, 2)}
+    if log:
+        (logging.info if need >= PIN_MIN else logging.debug)(
+            "[Frankenstein] model moves: system memory is short (%.2f GB available, %.2f GB to move, headroom %.2f GB): "
+            "this move does not use pinned memory or pre-touching", a / GB, need / GB, h / GB)
+    return False
 
 
 def _pin_release(ptr, total):
@@ -508,9 +585,11 @@ def _fast_to(self, *args, **kwargs):
             return cpu if sub is None else cpu.as_subclass(sub)
     pre = getattr(_tl, "pre", None)
     ent = pre.get(id(self)) if pre else None
-    slot = ent is not None and ent[0] is self and len(ent) > 3   # Module.to 配好的 pinned slot（小的 tensor 也有）
+    has = ent is not None and ent[0] is self           # Module.to 事先配好的（目的地或 pinned 的 slot）
+    slot = has and len(ent) > 3                        # pinned 的 slot（小的 tensor 也有）
     if ((dt is not None and dt != self.dtype) or not (slot or _eligible(torch, self))
-            or (self.requires_grad and torch.is_grad_enabled()) or torch._C._is_torch_function_mode_enabled()):
+            or (self.requires_grad and torch.is_grad_enabled()) or torch._C._is_torch_function_mode_enabled()
+            or (not has and (getattr(_tl, "short", False) or not _ram_ok(nbytes)))):   # 主記憶體不夠：不預先觸碰
         t0 = time.perf_counter()
         try:
             return _call_orig(orig, self, sub, args, kwargs)
@@ -600,6 +679,7 @@ def _module_to(self, *args, **kwargs):
         t = type(x)
         if (t is torch.Tensor or t is torch.nn.Parameter or _plain_sub(t)) and id(x) not in pre and _eligible(torch, x, mb):
             todo.append((x, key, mod))
+    short = False
     if _STATE["pin"] and todo:
         rest = []
         for x, key, mod in todo:
@@ -618,8 +698,10 @@ def _module_to(self, *args, **kwargs):
             pre[id(x)] = (x, slot.view(x.dtype).view(x.size()), None, "slot")
             mine.append(id(x))
         sizes = [x.numel() * x.element_size() for x, _, _ in rest]
+        need = sum(sizes)                              # 要新配的主記憶體（pinned 或照原本，都要這麼多）
+        short = bool(sizes) and not _ram_ok(need, log=True)
         pmin = PIN_MIN_PART if getattr(_tl, "part", 0) else PIN_MIN
-        slots = _pin_slots(sizes) if sizes and sum(sizes) >= pmin else None
+        slots = _pin_slots(sizes) if sizes and need >= pmin and not short else None
         if slots is not None:
             for (x, key, mod), sl in zip(rest, slots):
                 pre[id(x)] = (x, sl.view(x.dtype).view(x.size()), None, "slot")
@@ -627,15 +709,22 @@ def _module_to(self, *args, **kwargs):
                 mine.append(id(x))
             rest = []
         todo = rest
-    todo = [x for x, _, _ in todo if _eligible(torch, x)]
+    todo = [] if short else [x for x, _, _ in todo if _eligible(torch, x)]
+    if todo and not _STATE["pin"]:
+        short = not _ram_ok(sum(x.numel() * x.element_size() for x in todo), log=True)
+        if short:
+            todo = []
     for x in todo:
         dst = torch.empty(x.size(), dtype=x.dtype, device="cpu")
         pre[id(x)] = (x, dst, _submit(dst.view(-1).view(torch.uint8), ahead=True))
         mine.append(id(x))
     _STATE["prep_s"] += time.perf_counter() - t0
+    prev_short = getattr(_tl, "short", False)
+    _tl.short = short                                  # 不夠時，Tensor.to 對沒有事先配好的也不預先觸碰
     try:
         return orig(self, *args, **kwargs)
     finally:
+        _tl.short = prev_short
         for k in mine:                                 # 沒用到的（例如共用的參數、判斷不同）：取消、丟掉
             ent = pre.pop(k, None)
             if ent is not None:
@@ -761,12 +850,13 @@ def patch(torch, targets):
 
 def enable_pin(on=True, cap=None):
     """pinned 主記憶體（卸載、載入兩個方向）；cap：pinned 的上限（位元組），預設主記憶體的 PIN_CAP_FRAC。"""
+    try:
+        import psutil
+        _STATE["ram_total"] = int(psutil.virtual_memory().total)
+    except Exception:
+        pass
     if cap is None:
-        try:
-            import psutil
-            cap = int(psutil.virtual_memory().total * PIN_CAP_FRAC)
-        except Exception:
-            cap = 0
+        cap = int(_STATE["ram_total"] * PIN_CAP_FRAC)
     _STATE["pin"] = bool(on) and cap > 0
     _STATE["pin_cap"] = cap
 
@@ -822,6 +912,9 @@ def section_status():
                      "loads from pinned %.2f GB" % (s["pin_bytes"] / GB, s["pin_blocks"], s["pin_cap"] / GB,
                                                     s["pin_reuse_bytes"] / GB, s["pin_copy_bytes"] / GB,
                                                     s["pin_load_bytes"] / GB))
+        if s["short_n"]:
+            text += "; system memory was short %d time(s) (%.2f GB moved without pinning or pre-touching)" % (
+                s["short_n"], s["short_bytes"] / GB)
     elif not _ENABLED:
         text = "off (FRANKEN_MODEL_MOVE=0)"
     else:
@@ -830,7 +923,8 @@ def section_status():
                                  "fallback_d2h_bytes", "fallback_s", "pre_n", "pre_unused", "resident_n", "prep_s",
                                  "alloc_s", "wait_s", "copy_s", "last", "pin", "pin_cap", "pin_bytes", "pin_blocks",
                                  "pin_blocks_total", "pin_register_s", "pin_failed", "pin_reuse_n", "pin_reuse_bytes",
-                                 "pin_copy_n", "pin_copy_bytes", "pin_copy_s", "pin_load_n", "pin_load_bytes")}
+                                 "pin_copy_n", "pin_copy_bytes", "pin_copy_s", "pin_load_n", "pin_load_bytes",
+                                 "short_n", "short_bytes", "short_last")}
     return {"features": {"model_move": _STATE["installed"]}, "model_move": st, "rows": [["Model unloading", text]]}
 
 
@@ -846,7 +940,10 @@ def register(enabled=True):
                  "bytes are unchanged. Environment variable FRANKEN_MODEL_MOVE=0 turns it off (read at startup). "
                  "Large unloaded models are kept in pinned (page-locked) system memory: moves in both directions are "
                  "faster, and unloading a model whose weights were not changed on the GPU needs no copy. The pinned "
-                 "memory stays allocated while the model is on the GPU. FRANKEN_MODEL_PIN=0 turns this part off."),
+                 "memory stays allocated while the model is on the GPU. FRANKEN_MODEL_PIN=0 turns this part off. "
+                 "When a move would leave less free system memory than ComfyUI's RAM headroom (--cache-ram; at least "
+                 "6 GB, at most 9.6 GB), that move "
+                 "uses neither pinned memory nor pre-touching."),
         "status": section_status,
     }
     return True

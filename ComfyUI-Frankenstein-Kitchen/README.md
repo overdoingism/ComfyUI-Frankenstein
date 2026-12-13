@@ -29,6 +29,7 @@ MiniMax H3 的影片 VAE（ViT，36 層）每層的注意力前呼叫 `rms_rope_
 這裡一個 wave 一列（一個 workgroup 8 列），平方和照 kitchen 的樹狀順序（再用 wave 內的 shuffle），每一步的捨入照 kitchen 編出來的 code object（含 -ffast-math 改過的結合順序），所以結果逐位元相同。
 
 - VAE 的形狀（[4,1797,32,64]，f16，rot_dim 48，原地）：0.56～0.66 ms，kitchen 1.02～1.49 ms（微基準，wall clock）。
+- 2026-12-14 起列的排列合條件時（最後一維連續、每列的起點 8 bytes 對齊；VAE 的 q、k 都合）改用向量版：半個 wave 一列、一個 lane 一次讀寫四個元素，一個 wave 同時算兩列，結果同樣逐位元相同。VAE 的兩種段：[4,1797,32,64] 0.573 → 0.289 ms、[1,1797,32,64] 0.158 → 0.09 ms（微基準，wall clock）。環境變數 `FRANKEN_ROPE_D64V=0` 改回原本的版本。
 
 head dim 128（MiniMax H3 的 DiT，50 層，每層一次）：kitchen 的 wave32 版一個 lane 每次讀寫一個元素、型別在執行時分支，DiT 的形狀約只到頻寬的 1/3。這裡每個 lane 一次讀寫兩個元素（平方和的順序照 kitchen 的樹，用 wave 內的 shuffle 重排）、一個 wave 連續處理幾列，scale 每個 wave 讀一次，freqs 在同一個 token 的各個頭之間不重讀。
 

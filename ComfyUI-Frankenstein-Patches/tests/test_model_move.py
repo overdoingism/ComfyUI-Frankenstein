@@ -10,6 +10,8 @@
 #     從 pinned 載入後逐位元相同；沒改過的卸載不複製、改過的（原地改、換 .data）複製回去或照原本的路徑；
 #     kitchen 的內部 tensor 那種「非 Parameter」也一樣；模型丟掉之後那塊 pinned 釋放；總量不到 PIN_MIN 不用 pinned；
 #     inference mode 裡的搬移（ComfyUI 的情形，tensor 沒有版本計數）：ModelPatcher 沒有 backup 時不複製、有的時候複製。
+#   - 主記憶體不夠時（2026-12-12；可用量換成假的值）：新的模型不 pin、不預先觸碰，和原本的 .to("cpu") 相同；已有 slot 的照舊；
+#     單一 tensor 的搬移、pinned 關的時候也不預先觸碰；餘量照 ComfyUI 的 RAM_CACHE_HEADROOM（沒設時照它的預設），夾在 6～9.6 GB。
 #   - --bench：300 個 13 MB 的權重組成的模組，卸載（Module.to("cpu")）原本的路徑 對 範圍內，各量幾輪；
 #     另外 pinned：第一次卸載、載入、沒改過的再卸載。
 # 本檔由 Claude（AI）撰寫，2026-12-04。用法：python -B tests\test_model_move.py [--bench]
@@ -216,6 +218,124 @@ def kitchen_and_ggml(mv, dev, rnd, FakePatcher, fp):
     mv.PIN_MIN = pin_min
     del gm, gref
     gc.collect()
+
+
+def low_memory(mv, dev, Mod, u, loader, orig_to):
+    """主記憶體不夠時（2026-12-12）：不新配 pinned、不預先觸碰，照原本的 .to；已有的 slot 照舊。可用量換成假的值。"""
+    print("low system memory")
+    GiB = 1 << 30
+    real = mv._avail
+    a = real()
+    try:
+        import psutil
+        pa = psutil.virtual_memory().available
+        check("avail: close to psutil's available", a is not None and abs(a - pa) < GiB, "%.2f / %.2f GB" % (a / GiB, pa / GiB))
+    except ImportError:
+        check("avail: a number", isinstance(a, int) and a > 0)
+    tot = mv._STATE["ram_total"]
+    h0 = mv._headroom()
+    lo, hi = 6 * GiB, int(9.6 * GiB)
+
+    def clamp(h):
+        return min(hi, max(lo, h))
+    check("headroom: ComfyUI's default without ComfyUI (10% of RAM, 2..10 GB), clamped to 6..9.6 GB",
+          mv.HEADROOM_MIN == lo and mv.HEADROOM_MAX == hi and h0 == clamp(int(min(10 * GiB, max(2 * GiB, tot * 0.10)))),
+          "%.2f GB of %.1f GB" % (h0 / GiB, tot / GiB))
+    comfy = types.ModuleType("comfy")
+    cmm = types.ModuleType("comfy.memory_management")
+    comfy.memory_management = cmm
+    had = {k: sys.modules.get(k) for k in ("comfy", "comfy.memory_management")}
+    sys.modules["comfy"], sys.modules["comfy.memory_management"] = comfy, cmm
+    try:
+        got = []
+        for v in (3 * GiB, 8 * GiB, 20 * GiB):
+            cmm.RAM_CACHE_HEADROOM = v
+            got.append(mv._headroom())
+        check("headroom: follows RAM_CACHE_HEADROOM within 6..9.6 GB (3 -> 6, 8 -> 8, 20 -> 9.6)",
+              got == [lo, 8 * GiB, hi], str([round(g / GiB, 2) for g in got]))
+        cmm.RAM_CACHE_HEADROOM = 0
+        check("headroom: 0 (not set yet) -> default", mv._headroom() == h0)
+    finally:
+        for k, v in had.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    try:
+        mv._avail = lambda: h0 + 5 * GiB
+        check("ram_ok: exactly the headroom left -> ok; one byte less -> short",
+              mv._ram_ok(5 * GiB) and not mv._ram_ok(5 * GiB + 1))
+        mv._avail = lambda: None
+        check("ram_ok: unknown -> ok", mv._ram_ok(1 << 40))
+
+        def snap():
+            return {k: mv._STATE[k] for k in ("pin_blocks_total", "fast_n", "short_n", "fallback_d2h_n", "pin_reuse_n",
+                                              "pin_copy_n")}
+
+        def delta(s0):
+            return {k: mv._STATE[k] - v for k, v in s0.items()}
+
+        # 已有 slot 的模型：不夠時照樣交回 slot、複製回 slot，不配新的
+        mv._avail = real
+        m4 = Mod()
+        u.run(lambda: m4.to("cpu"))
+        loader.run(lambda: m4.to(dev))
+        torch.cuda.synchronize()
+        with torch.no_grad():
+            m4.ws[0].mul_(2)
+        ref4 = {k: orig_to(v, "cpu") for k, v in m4.state_dict().items()}
+        mv._avail = lambda: 0
+        s0 = snap()
+        u.run(lambda: m4.to("cpu"))
+        d = delta(s0)
+        sd = m4.state_dict()
+        check("short: existing slots still used (unchanged returned, changed copied back), no new block",
+              d["pin_reuse_n"] == 7 and d["pin_copy_n"] == 1 and d["pin_blocks_total"] == 0 and d["short_n"] == 0
+              and all(sd[k].is_pinned() and torch.equal(sd[k], ref4[k]) for k in ref4), str(d))
+        # 新的模型：不 pin、不預先觸碰，和原本的 .to("cpu") 相同
+        m3 = Mod()
+        ref3 = {k: orig_to(v, "cpu") for k, v in m3.state_dict().items()}
+        s0 = snap()
+        u.run(lambda: m3.to("cpu"))
+        d = delta(s0)
+        sd = m3.state_dict()
+        check("short: new model -> no pinned block, no pre-touch, ComfyUI's own .to",
+              d["pin_blocks_total"] == 0 and d["fast_n"] == 0 and d["short_n"] == 1 and d["fallback_d2h_n"] == 8, str(d))
+        check("short: new model bytes and look identical to .to('cpu')", all(same(sd[k], ref3[k]) for k in ref3))
+        # 直接搬一個 tensor（不經 Module.to）
+        w = torch.randn(1 << 20, device=dev)
+        s0 = snap()
+        out = u.run(lambda: w.to("cpu"))
+        d = delta(s0)
+        check("short: single Tensor.to -> no pre-touch", d["fast_n"] == 0 and d["short_n"] == 1 and same(out, orig_to(w, "cpu")),
+              str(d))
+        # pinned 關的時候：預先觸碰也不做
+        mv._STATE["pin"] = False
+        m5 = Mod()
+        ref5 = {k: orig_to(v, "cpu") for k, v in m5.state_dict().items()}
+        s0 = snap()
+        u.run(lambda: m5.to("cpu"))
+        d = delta(s0)
+        sd = m5.state_dict()
+        check("short, pin off: no pre-touch, bytes identical", d["fast_n"] == 0 and d["short_n"] == 1
+              and all(same(sd[k], ref5[k]) for k in ref5), str(d))
+        mv._avail = real
+        m6 = Mod()
+        s0 = snap()
+        u.run(lambda: m6.to("cpu"))
+        d = delta(s0)
+        check("enough memory, pin off: pre-touched as before (7 tensors >= 1 MB)", d["fast_n"] == 7 and d["short_n"] == 0, str(d))
+        mv._STATE["pin"] = True
+        inst = mv._STATE["installed"]
+        mv._STATE["installed"] = True                  # 狀態文字只在裝好時顯示
+        st = mv.section_status()
+        mv._STATE["installed"] = inst
+        check("status: shows the short count", "system memory was short" in st["rows"][0][1]
+              and st["model_move"]["short_n"] == mv._STATE["short_n"], st["rows"][0][1][-90:])
+        del m3, m4, m5, m6, sd, ref3, ref4, ref5, w, out
+    finally:
+        mv._avail = real
+        mv._STATE["pin"] = True
 
 
 def main():
@@ -589,6 +709,7 @@ def main():
     check("pin (inference mode): bytes identical", all(torch.equal(sd2[k], ref2[k]) for k in ref2))
     del m2, sd2
     kitchen_and_ggml(mv, dev, rnd, FakePatcher, fp)
+    low_memory(mv, dev, Mod, u, loader, orig_to)
     # 丟掉模型：那塊 pinned 釋放
     del m, sd, tiny
     gc.collect()

@@ -7,13 +7,18 @@
 #   scale：D 個元素）。回傳 (q_out, k_out)（k 是 None 時 k_out 也是 None）；inplace 時寫回 q、k。
 #   不支援的情況回傳 None，由呼叫端走原本的路徑。檢查照 kitchen 的 dlpack_bindings.cpp（require_rope_shapes 等）。
 #   head dim 128 另外要求：q、k 的最後一維連續、每列的起點 4 bytes 對齊；split half 時 rot_dim 是 4 的倍數。
+#   2026-12-14：head dim 64 在符合 head dim 128 的條件時改用向量版（rms_rope_d64v_*，每個 lane 一次讀 4 bytes、一個 wave
+#   處理連續幾列），結果和原本的 d64 版逐位元相同；不符合時照舊。D64_VEC＝False（或環境變數 FRANKEN_ROPE_D64V=0，
+#   載入時讀一次）一律用原本的 d64 版（比較用）。
 import ctypes
+import os
 
 import torch
 
 from . import hip
 
 HEAD_DIMS = (64, 128)
+D64_VEC = os.environ.get("FRANKEN_ROPE_D64V", "1") != "0"
 _XC = {torch.float16: "h", torch.bfloat16: "b"}
 _SC = {torch.float32: 0, torch.float16: 1, torch.bfloat16: 2}         # kitchen 的 dtype 編碼
 _MOD = None
@@ -94,6 +99,22 @@ def supported(q, k, freqs, q_scale, k_scale=None, rot_dim=0, split_half=True):
     return rows < 2 ** 31 - 8
 
 
+RPW64 = 8                                                               # head dim 64 的向量版：一個 wave 連續處理幾列（偶數）
+
+
+def _vec8_ok(t):
+    """head dim 64 的向量版：最後一維連續、每列的起點 8 bytes 對齊（以 64 位元讀寫四個元素）。"""
+    e = _eff(t)
+    return t.stride(3) == 1 and t.data_ptr() % 8 == 0 and all(s % 4 == 0 for s in e[:3])
+
+
+def _vec64(q, k, qo, ko, rot, split_half):
+    """head dim 64 的向量版的條件（q、k 與輸出都要符合）；split half 時 rot_dim 是 8 的倍數。"""
+    if not D64_VEC or (split_half and rot % 8):
+        return False
+    return all(t is None or _vec8_ok(t) for t in (q, k, qo, ko))
+
+
 def _fvec(freqs):
     """freqs 的 (2, 2) 連續、每個 p 的起點 4 bytes 對齊：一次 32 位元讀 (fx0, fx1)。"""
     s = freqs.stride()
@@ -118,21 +139,26 @@ def rms_rope(q, k, freqs, q_scale, k_scale=None, eps=1e-6, rot_dim=0, split_half
     rows = q.shape[0] * q.shape[1] * q.shape[2]
     if rows == 0:
         return qo, ko
-    name = "rms_rope_d%d_x%s_f%s_%s" % (D, _XC[q.dtype], _XC[freqs.dtype], "s" if split_half else "i")
+    vec64 = D == 64 and _vec64(q, k, qo, ko, rot, split_half)
+    name = "rms_rope_d%d%s_x%s_f%s_%s" % (D, "v" if vec64 else "", _XC[q.dtype], _XC[freqs.dtype],
+                                         "s" if split_half else "i")
     fn = _FN.get(name)
     if fn is None:
         fn = _FN[name] = _mod().fn(name)
     sx, so, sf = q.stride(), qo.stride(), freqs.stride()
     ptrs = (q.data_ptr(), 0 if k is None else k.data_ptr(), freqs.data_ptr(), qs.data_ptr(),
             0 if k is None else ks.data_ptr(), qo.data_ptr(), 0 if k is None else ko.data_ptr())
-    if D == 64:
+    if D == 64 and not vec64:
         a = _Args(*ptrs, rows, q.shape[1], q.shape[2], freqs.shape[0], freqs.shape[1], freqs.shape[2],
                   sx[0], sx[1], sx[2], sx[3], so[0], so[1], so[2], so[3],
                   sf[0], sf[1], sf[2], sf[3], sf[4], sf[5],
                   rot, _SC[q_scale.dtype], float(eps), 0 if k is None else 1)
         hip.launch_packed(fn, ((rows + 7) // 8, 1, 1), 256, a)
         return qo, ko
-    rpw = 8 if rows >= (1 << 18) else 1                                 # 一個 wave 連續處理幾列
+    if D == 64:
+        rpw = RPW64 if rows >= (1 << 15) else 2                         # 半個 wave 一列：一個 wave 至少兩列
+    else:
+        rpw = 8 if rows >= (1 << 18) else 1                             # 一個 wave 連續處理幾列
     a = _Args128(*ptrs, rows, q.shape[1], q.shape[2], freqs.shape[0], freqs.shape[1], freqs.shape[2],
                  sx[0], sx[1], sx[2], so[0], so[1], so[2],
                  sf[0], sf[1], sf[2], sf[3], sf[4], sf[5],

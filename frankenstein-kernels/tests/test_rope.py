@@ -13,6 +13,8 @@
 # 4. 不支援的輸入回 False（head dim 96、f32 的 x／freqs、奇數 rot_dim、scale 長度不符、q、k stride 不同；
 #    head dim 128 的 split half rot_dim 不是 4 的倍數、最後一維不連續、列的起點沒有 4 bytes 對齊）。
 # --bench：VAE 的形狀與 H3 DiT 的形狀量時間（wall clock＋synchronize），對照 kitchen。
+# 2026-12-14：head dim 64 預設走向量版（frankenstein_core.rope.D64_VEC）；環境變數 FRANKEN_ROPE_D64V=0 跑一次，測原本的 d64 版。
+#   --bench 另外量 VAE 的 B＝1 段，並對照原本的 d64 版；--rpw 量向量版一個 wave 處理幾列。
 import argparse
 import os
 import sys
@@ -119,7 +121,9 @@ def main():
     ap.add_argument("--seeds", type=int, default=2)
     ap.add_argument("--big", action="store_true", help="H3 DiT 的完整形狀（L＝37823）")
     ap.add_argument("--only128", action="store_true")
+    ap.add_argument("--rpw", action="store_true", help="--bench 時另外量 head dim 64 向量版的 rpw")
     a = ap.parse_args()
+    print("head dim 64 vector kernel:", fr.D64_VEC)
     from comfy_kitchen.backends import hip as KH_  # noqa: N811
     KH = KH_
     print("torch", torch.__version__, torch.cuda.get_device_name(0))
@@ -146,6 +150,12 @@ def main():
     for seed in range(8):
         run_case(64, F16, F16, F16, True, 48, True, True, True, (1, 1, 0), 3.0, 100 + seed, B=4, L=1797, NH=32)
     print("VAE shape: %d checks, %d fail total" % (checks - c0, fails))
+    c0 = checks                                                      # 向量版的邊界：列數奇數、一個頭、列數不是 rpw 的倍數
+    for (B, L, NH) in ((1, 7, 3), (1, 5, 1), (3, 11, 1), (4, 1795, 31), (1, 1797, 32)):
+        for split, rot in ((True, 48), (True, 64), (False, 0)):
+            run_case(64, F16, F16, F16, split, rot, True, True, True, (1, 1, 0), 3.0, 300 + L, B=B, L=L, NH=NH)
+            run_case(64, BF16, BF16, F32, split, rot, False, False, True, (0, 1, 0), 1.0, 400 + L, B=B, L=L, NH=NH)
+    print("vector edge shapes: %d checks, %d fail total" % (checks - c0, fails))
     c0 = checks
     for seed in range(4):                                            # H3 DiT（qkv 切片、原地、rot_dim 96）
         run_case(128, BF16, BF16, BF16, True, 96, True, True, True, (1, 1, 0), 3.0, 200 + seed, B=1,
@@ -211,12 +221,6 @@ def main():
             print("bench %-18s %.3f ms (%.0f GB/s)" % (name, ms, nb2 / ms / 1e6))
         del qkv, q2, k2
     if a.bench:
-        B, L, NH = 4, 1797, 32
-        qkv = torch.randn(B, L, NH, 192, device=dev, dtype=F16)
-        q, k, _ = torch.chunk(qkv, 3, dim=-1)
-        fq = make_freqs([B, L, 1], 24, F16, dev, None)
-        sc = torch.ones(64, device=dev, dtype=F16)
-
         def t(fn, n=200):
             for _ in range(10):
                 fn()
@@ -226,13 +230,36 @@ def main():
                 fn()
             torch.cuda.synchronize()
             return (time.perf_counter() - t0) / n * 1e3
-        nbytes = 2 * 2 * B * L * NH * 64 * 2 + fq.numel() * 2
-        for name, fn in [("kitchen", lambda: KH.rms_rope_split_half_(q, k, fq, sc, None, 1e-5, 48)),
-                         ("frankenstein", lambda: fr.rms_rope(q, k, fq, sc, None, 1e-5, 48, True, True)),
-                         ("kitchen", lambda: KH.rms_rope_split_half_(q, k, fq, sc, None, 1e-5, 48)),
-                         ("frankenstein", lambda: fr.rms_rope(q, k, fq, sc, None, 1e-5, 48, True, True))]:
-            ms = t(fn)
-            print("bench %-12s %.3f ms (%.0f GB/s)" % (name, ms, nbytes / ms / 1e6))
+
+        def frv(vec, q, k, fq, sc):
+            def run():
+                fr.D64_VEC = vec
+                fr.rms_rope(q, k, fq, sc, None, 1e-5, 48, True, True)
+            return run
+        vec0 = fr.D64_VEC
+        for B in (4, 1):                                             # H3 影片 VAE 的兩種段（B＝4、B＝1）
+            L, NH = 1797, 32
+            qkv = torch.randn(B, L, NH, 192, device=dev, dtype=F16)
+            q, k, _ = torch.chunk(qkv, 3, dim=-1)
+            fq = make_freqs([B, L, 1], 24, F16, dev, None)
+            sc = torch.ones(64, device=dev, dtype=F16)
+            nbytes = 2 * 2 * B * L * NH * 64 * 2 + fq.numel() * 2
+            for name, fn in [("kitchen", lambda: KH.rms_rope_split_half_(q, k, fq, sc, None, 1e-5, 48)),
+                             ("frankenstein d64", frv(False, q, k, fq, sc)),
+                             ("frankenstein d64v", frv(True, q, k, fq, sc)),
+                             ("kitchen", lambda: KH.rms_rope_split_half_(q, k, fq, sc, None, 1e-5, 48)),
+                             ("frankenstein d64", frv(False, q, k, fq, sc)),
+                             ("frankenstein d64v", frv(True, q, k, fq, sc))]:
+                ms = t(fn)
+                print("bench B=%d %-18s %.3f ms (%.0f GB/s)" % (B, name, ms, nbytes / ms / 1e6))
+            if a.rpw:                                                # 向量版一個 wave 處理幾列
+                for r in (2, 4, 8, 16, 32):
+                    fr.RPW64 = r
+                    ms = t(frv(True, q, k, fq, sc))
+                    print("bench B=%d d64v rpw=%-2d %.3f ms (%.0f GB/s)" % (B, r, ms, nbytes / ms / 1e6))
+                fr.RPW64 = 8
+            del qkv, q, k
+        fr.D64_VEC = vec0
     print("TOTAL: %d checks, %d fail" % (checks + len(neg) + len(pos), fails))
     sys.exit(1 if fails else 0)
 

@@ -14,8 +14,11 @@
 # 做法：只在 comfy.model_management.free_memory（決定卸載多少）執行期間，get_free_memory 的「裝置空閒」改成
 #   min(hipMemGetInfo 的 free, DXGI 的 Budget − CurrentUsage)，torch 快取的部分照舊。其他呼叫（取樣的分批、VAE 的分塊、
 #   載入時能放多少在 GPU 上）完全不變，所以運算的形狀與數值不變，只差卸載的多寡。
-# DXGI：IDXGIAdapter3::QueryVideoMemoryInfo（本程序、local 區段），以 ctypes 直接呼叫 COM 的 vtable；配接器用
-#   AMD 的 VendorId 加上 dedicated 顯存和 torch 回報的總量最接近者（差 10% 以內）找；找不到就不裝。
+# DXGI：IDXGIAdapter3::QueryVideoMemoryInfo（本程序、local 區段），以 ctypes 直接呼叫 COM 的 vtable。
+# 配接器（2026-12-12 起；一台可能不只一張卡）：從 ComfyUI 用的裝置取 torch 的 PCI 位址（pci_bus_id、pci_device_id），
+#   和每個 AMD 配接器的 PCI 位址（由它的 LUID 經 D3DKMTOpenAdapterFromLuid＋D3DKMTQueryAdapterInfo 的
+#   KMTQAITYPE_ADAPTERADDRESS 取得）對。對不到時才退回「dedicated 顯存和 torch 回報的總量差 10% 以內」，
+#   而且這樣的配接器只能有一個（例如兩張同型號的卡就分不出來）；都不行就不裝。
 # 開關：環境變數 FRANKEN_VRAM_BUDGET=0（載入時讀一次）。
 import contextlib
 import ctypes
@@ -26,7 +29,7 @@ import uuid
 
 GB = 1 << 30
 _tl = threading.local()
-_STATE = {"installed": False, "reason": "not installed", "adapter": None, "dev_index": None,
+_STATE = {"installed": False, "reason": "not installed", "adapter": None, "match": None, "dev_index": None,
           "calls": 0, "lowered": 0, "max_gap_gb": 0.0, "last": None}
 _A3 = None
 
@@ -76,13 +79,66 @@ def _ref(x):
     return ctypes.c_void_p(ctypes.addressof(x))
 
 
-def find_adapter(total_bytes):
-    """AMD（VendorId 0x1002）、dedicated 顯存和 total_bytes 最接近（差 10% 以內）的配接器 → (IDXGIAdapter3, 描述)。"""
+class _OPENFROMLUID(ctypes.Structure):          # D3DKMT_OPENADAPTERFROMLUID
+    _fields_ = [("AdapterLuid", _LUID), ("hAdapter", ctypes.c_uint)]
+
+
+class _QUERYINFO(ctypes.Structure):             # D3DKMT_QUERYADAPTERINFO
+    _fields_ = [("hAdapter", ctypes.c_uint), ("Type", ctypes.c_int), ("pPrivateDriverData", ctypes.c_void_p),
+                ("PrivateDriverDataSize", ctypes.c_uint)]
+
+
+class _ADDRESS(ctypes.Structure):               # D3DKMT_ADAPTERADDRESS
+    _fields_ = [("BusNumber", ctypes.c_uint), ("DeviceNumber", ctypes.c_uint), ("FunctionNumber", ctypes.c_uint)]
+
+
+_KMTQAITYPE_ADAPTERADDRESS = 6
+
+
+def _pci_of(luid):
+    """配接器（LUID）的 PCI 位址 (bus, device)；讀不到回傳 None。"""
+    try:
+        gdi = ctypes.windll.gdi32
+        o = _OPENFROMLUID()
+        o.AdapterLuid.Low, o.AdapterLuid.High = luid.Low, luid.High
+        if gdi.D3DKMTOpenAdapterFromLuid(ctypes.byref(o)) != 0:
+            return None
+        try:
+            addr = _ADDRESS()
+            q = _QUERYINFO(o.hAdapter, _KMTQAITYPE_ADAPTERADDRESS, ctypes.addressof(addr), ctypes.sizeof(addr))
+            if gdi.D3DKMTQueryAdapterInfo(ctypes.byref(q)) != 0:
+                return None
+            return (int(addr.BusNumber), int(addr.DeviceNumber))
+        finally:
+            c = ctypes.c_uint(o.hAdapter)                       # D3DKMT_CLOSEADAPTER 只有 hAdapter 一欄
+            gdi.D3DKMTCloseAdapter(ctypes.byref(c))
+    except (AttributeError, OSError):
+        return None
+
+
+def pick_adapter(cands, total_bytes, pci=None):
+    """cands：[{"name", "mem", "pci"}…]（AMD 的配接器）→ (cands 的索引, 怎麼對到的) 或 (None, 原因)。
+    先比 PCI 位址；對不到時，dedicated 顯存和 total_bytes 差 10% 以內的只有一個才用它。"""
+    if pci is not None:
+        hit = [i for i, c in enumerate(cands) if c.get("pci") == pci]
+        if len(hit) == 1:
+            return hit[0], "PCI %02x:%02x" % pci
+    near = [i for i, c in enumerate(cands) if abs(c["mem"] - total_bytes) <= total_bytes * 0.1]
+    if len(near) == 1:
+        return near[0], "memory size"
+    if not near:
+        return None, "no AMD DXGI adapter with ~%.1f GB dedicated memory" % (total_bytes / GB)
+    return None, "%d AMD DXGI adapters with ~%.1f GB and no PCI match; cannot tell which one ComfyUI uses" % (
+        len(near), total_bytes / GB)
+
+
+def find_adapter(total_bytes, pci=None):
+    """ComfyUI 用的卡的 DXGI 配接器 → (IDXGIAdapter3, 描述) 或 (None, 原因)。pci＝torch 給的 (bus, device)。"""
     f = ctypes.c_void_p()
     iid = _guid(_IID_FACTORY1)
     if ctypes.windll.dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(f)) != 0:
         return None, "CreateDXGIFactory1 failed"
-    best = None
+    cands, ptrs, seen = [], [], set()
     i = 0
     while True:
         a = ctypes.c_void_p()
@@ -90,17 +146,29 @@ def find_adapter(total_bytes):
             break
         d = _DESC1()
         if _vcall(a, 10, _ref(d)) == 0 and d.VendorId == 0x1002:    # IDXGIAdapter1::GetDesc1
-            gap = abs(d.DedicatedVideoMemory - total_bytes)
-            if gap <= total_bytes * 0.1 and (best is None or gap < best[0]):
-                best = (gap, a, d.Description)
+            key = (d.AdapterLuid.Low, d.AdapterLuid.High)
+            if key not in seen:
+                seen.add(key)
+                cands.append({"name": d.Description, "mem": int(d.DedicatedVideoMemory), "pci": _pci_of(d.AdapterLuid)})
+                ptrs.append(a)
         i += 1
-    if best is None:
-        return None, "no AMD DXGI adapter with ~%.1f GB dedicated memory" % (total_bytes / GB)
+    k, how = pick_adapter(cands, total_bytes, pci)
+    if k is None:
+        return None, how
     a3 = ctypes.c_void_p()
     g3 = _guid(_IID_ADAPTER3)
-    if _vcall(best[1], 0, _ref(g3), _ref(a3)) != 0:                 # QueryInterface → IDXGIAdapter3
+    if _vcall(ptrs[k], 0, _ref(g3), _ref(a3)) != 0:                 # QueryInterface → IDXGIAdapter3
         return None, "IDXGIAdapter3 not available"
-    return a3, best[2]
+    _STATE["match"] = how
+    return a3, "%s (%s)" % (cands[k]["name"], how)
+
+
+def torch_pci(props):
+    """torch 的裝置資料 → (bus, device)；沒有這兩欄時回傳 None。"""
+    bus, dev = getattr(props, "pci_bus_id", None), getattr(props, "pci_device_id", None)
+    if bus is None or dev is None:
+        return None
+    return (int(bus), int(dev))
 
 
 def dxgi_free():
@@ -127,7 +195,8 @@ def install():
         _STATE["reason"] = "torch device is %s" % dev
         return False
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    a3, desc = find_adapter(torch.cuda.get_device_properties(idx).total_memory)
+    props = torch.cuda.get_device_properties(idx)
+    a3, desc = find_adapter(props.total_memory, torch_pci(props))
     if a3 is None:
         _STATE["reason"] = desc
         return False
@@ -207,7 +276,7 @@ def section_status():
         text = "off (FRANKEN_VRAM_BUDGET=0)"
     else:
         text = "not installed (%s)" % _STATE["reason"]
-    st = {k: _STATE[k] for k in ("installed", "adapter", "calls", "lowered", "max_gap_gb", "last")}
+    st = {k: _STATE[k] for k in ("installed", "adapter", "match", "calls", "lowered", "max_gap_gb", "last")}
     real = dxgi_free() if _STATE["installed"] else None
     if real is not None:
         st["dxgi_free_gb_now"] = round(real / GB, 2)

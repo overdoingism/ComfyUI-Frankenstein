@@ -11,10 +11,10 @@
 | 資料夾 | 是什麼 | 授權 |
 |---|---|---|
 | `ComfyUI-Frankenstein`（`af40fc1`） | 控制面：`/frankenstein/` 的網頁與 HTTP API、ComfyUI 側邊欄、MIOpen 的預先載入 | Apache-2.0 |
-| `ComfyUI-Frankenstein-Patches`（`7ce5ae7`） | ComfyUI 本體的補丁與節點（注意力 kernel、Wan VACE 跳過、卸載模型、文字編碼器的顯存、MiniMax H3 的 adaLN 與 SwiGLU 等） | GPL-3.0-only |
-| `ComfyUI-Frankenstein-GGUF`（`3f5d4fa`） | ComfyUI-GGUF 的 fork 裡我們的部分：GGUF 原生反量化、LoRA 合成、量化 Linear（fp8／int8） | Apache-2.0 |
-| `ComfyUI-Frankenstein-Kitchen`（`c169506`） | comfy-kitchen 的後端（NVFP4 反量化、RMSNorm＋RoPE） | Apache-2.0 |
-| `frankenstein-kernels`（`e6efbd9`） | HIP kernel 與 Python 介面（不依賴 ComfyUI） | Apache-2.0 |
+| `ComfyUI-Frankenstein-Patches`（`2f5367d`） | ComfyUI 本體的補丁與節點（注意力 kernel、Wan VACE 跳過、卸載模型、文字編碼器的顯存、MiniMax H3 的 adaLN 與 SwiGLU 等） | GPL-3.0-only |
+| `ComfyUI-Frankenstein-GGUF`（`0e2d53b`） | ComfyUI-GGUF 的 fork 裡我們的部分：GGUF 原生反量化、LoRA 合成、量化 Linear（fp8／int8） | Apache-2.0 |
+| `ComfyUI-Frankenstein-Kitchen`（`980bc0b`） | comfy-kitchen 的後端（NVFP4 反量化、RMSNorm＋RoPE） | Apache-2.0 |
+| `frankenstein-kernels`（`d3d3729`） | HIP kernel 與 Python 介面（不依賴 ComfyUI） | Apache-2.0 |
 | `patches/2.15.0` | PyTorch 2.15.0（ROCm）的 patch | BSD-3-Clause |
 | `patches/rocm-10.1.0` | hipBLASLt（ROCm 10.1.0）的 patch | MIT |
 

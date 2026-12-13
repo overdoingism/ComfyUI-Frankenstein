@@ -367,3 +367,144 @@ FK_ROPE128(rms_rope_d128_xh_fh_i, 0, 0, false)
 FK_ROPE128(rms_rope_d128_xh_fb_i, 0, 1, false)
 FK_ROPE128(rms_rope_d128_xb_fh_i, 1, 0, false)
 FK_ROPE128(rms_rope_d128_xb_fb_i, 1, 1, false)
+
+// ===================== head dim 64 的向量版（2026-12-14） =====================
+// 算法和上面的 d64 版（kitchen 的 rms_rope_kernel）相同、逐位元相同；只改讀寫與分工：半個 wave（16 lanes）做一列、一個 wave
+// 同時做兩列（lanes 0～15、16～31），lane l 一次讀 x[4l..4l+3]（8 bytes，一列 128 bytes 一次讀完）。每列固定的指令
+// （平方和的歸約、rsq、廣播）兩列共用一份。一個 wave 連續處理 rpw 列；scale 每個 wave 讀一次，freqs 在列的 freqs
+// 位置沒變時（同一個 token 的各個頭）不重讀。H3 影片 VAE 的形狀（[4,1797,32,64]、rot_dim 48、原地）原本約 200 GB/s。
+//   - 平方和：kitchen 的 thread t 持有 x[t]²，依 s＝32,16,8,4,2,1 做 red[t] += red[t+s]。這裡 t＝4l＋e：
+//     s＝32 是和 lane l^8 的同一個 e 相加；s＝16,8,4 是 lane 的 xor 4,2,1；s＝2、1 在同一個 lane 裡：(e0＋e2)＋(e1＋e3)。
+//     xor 8 以下都不出半個 wave。l＝0 的結合順序和 kitchen 的樹根相同（加法可交換）。
+//   - rrms、正規化、旋轉、rot_dim 之後的尾段：同上面的 d64 版（rcp_iflag(64)、v_rsq_f32 不縮放、x × (rrms × scale) 等）。
+// 限制（其他情況由 Python 端用上面的 d64 版）：最後一維連續、每列的起點 8 bytes 對齊；split half 的 rot_dim 是 8 的倍數
+// （一個 lane 的 4 個元素在同一側、夥伴也在同一個 lane）；交錯的 rot_dim 偶數即可。
+
+// combine 的同值版：fa、fb 是從 freqs（型別 FC）讀出來的，rnd<FC> 是恆等；x 的型別和 freqs 相同時 xa、xb（已捨入成 T）
+// 的 rnd<FC> 也是恆等。原本的寫法 rnd 用 asm volatile，編譯器刪不掉，這裡直接省略（結果相同）。
+// 已經是 T 的值（捨入過）轉成 16 位元：直接轉（精確），不再做 round_f16 的 asm（bits16 是給還沒捨入成 T 的值用的）
+template <int TC> __device__ __forceinline__ uint32_t bits16x(float v) {
+    if (TC == 0) return (uint32_t)__half_as_ushort(__float2half_rn(v));
+    return __float_as_uint(v) >> 16;
+}
+
+template <int FC, bool XSAME> __device__ __forceinline__ float combine_v(float fa, float xa, float fb, float xb) {
+    const float pa = rnd<FC>(fa * (XSAME ? xa : rnd<FC>(xa)));
+    return rnd<FC>(pa + fb * (XSAME ? xb : rnd<FC>(xb)));
+}
+
+template <int TC, int FC, bool SPLIT> __device__ __forceinline__ uint32_t rot_pair_v(int d, int half, float n0, float n1,
+                                                                                    float p0, float p1, const float* fr) {
+    constexpr bool XS = TC == FC;
+    float o0, o1;
+    if (SPLIT) {
+        if (d < half) {
+            o0 = combine_v<FC, XS>(fr[0], n0, fr[1], p0);
+            o1 = combine_v<FC, XS>(fr[2], n1, fr[3], p1);
+        } else {
+            o0 = combine_v<FC, XS>(fr[1], n0, fr[0], p0);
+            o1 = combine_v<FC, XS>(fr[3], n1, fr[2], p1);
+        }
+    } else {
+        o0 = combine_v<FC, XS>(fr[0], n0, fr[1], n1);
+        o1 = combine_v<FC, XS>(fr[2], n0, fr[3], n1);
+    }
+    if (XS) return bits16x<TC>(o0) | (bits16x<TC>(o1) << 16);      // o 已捨入成 FC＝T
+    return bits16<TC>(o0) | (bits16<TC>(o1) << 16);
+}
+
+__device__ __forceinline__ float sumsq64h(const float* x, int lane) {
+    float s[4];
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float q = x[e] * x[e];                               // contract off：平方各自捨入
+        s[e] = q + __shfl_xor(q, 8, 32);                           // s＝32：x[t]² ＋ x[t+32]²
+    }
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {                        // s＝16,8,4
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) s[e] = s[e] + __shfl_xor(s[e], off, 32);
+    }
+    const float r = (s[0] + s[2]) + (s[1] + s[3]);                 // s＝2，再 s＝1
+    return __shfl(r, lane & 16, 32);                               // 各半個 wave 的 l＝0
+}
+
+template <int TC, int FC, bool SPLIT>
+__device__ __forceinline__ void one64h(uint2 u, const float* sc, const float* fr, const Rope128Args& A,
+                                       void* out, long long ooff, int lane, bool valid) {
+    const int rot = A.rot, half = rot >> 1;
+    const float x[4] = {lo16<TC>(u.x), hi16<TC>(u.x), lo16<TC>(u.y), hi16<TC>(u.y)};
+    const float rr = __builtin_amdgcn_rsqf(__builtin_fmaf(sumsq64h(x, lane), rcp_iflag(64.0f), A.eps));
+    const int l = lane & 15, d = 4 * l;
+    float n[4];
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) n[e] = rnd<TC>(x[e] * (rr * sc[e]));
+    float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (SPLIT) {                                                   // 夥伴：d < half → d + half，否則 d − half（全部 lane 都做 shuffle）
+        const uint32_t N0 = bits16x<TC>(n[0]) | (bits16x<TC>(n[1]) << 16);   // n 已捨入成 T
+        const uint32_t N1 = bits16x<TC>(n[2]) | (bits16x<TC>(n[3]) << 16);
+        const int pd = d < rot ? (d < half ? d + half : d - half) : d;
+        const int src = (lane & 16) | (pd >> 2);
+        const uint32_t P0 = (uint32_t)__shfl((int)N0, src, 32), P1 = (uint32_t)__shfl((int)N1, src, 32);
+        p[0] = lo16<TC>(P0); p[1] = hi16<TC>(P0); p[2] = lo16<TC>(P1); p[3] = hi16<TC>(P1);
+    }
+    uint32_t w0, w1;
+    if (d < rot) w0 = rot_pair_v<TC, FC, SPLIT>(d, half, n[0], n[1], p[0], p[1], fr);
+    else w0 = bits16_mul<TC>(x[0] * rr, sc[0]) | (bits16_mul<TC>(x[1] * rr, sc[1]) << 16);
+    if (d + 2 < rot) w1 = rot_pair_v<TC, FC, SPLIT>(d + 2, half, n[2], n[3], p[2], p[3], fr + 4);
+    else w1 = bits16_mul<TC>(x[2] * rr, sc[2]) | (bits16_mul<TC>(x[3] * rr, sc[3]) << 16);
+    if (valid) ((uint2*)((uint16_t*)out + ooff))[l] = make_uint2(w0, w1);
+}
+
+template <int TC, int FC, bool SPLIT>
+__device__ __forceinline__ void body64h(const Rope128Args& A) {
+    const int lane = threadIdx.x & 31, h = lane >> 4, d = 4 * (lane & 15);
+    long long row = ((long long)blockIdx.x * 8 + (threadIdx.x >> 5)) * A.rpw;
+    if (row >= A.rows) return;                                     // 整個 wave 一起離開（rpw 是偶數）
+    const long long rend = row + A.rpw < A.rows ? row + A.rpw : A.rows;
+    float qsc[4], ksc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        qsc[e] = ld_scale(A.qs, d + e, A.s_code);
+        if (A.has_k) ksc[e] = ld_scale(A.ks, d + e, A.s_code);
+    }
+    long long r = row + h;                                         // 這半個 wave 的列
+    long long i2 = r % A.dim2;
+    long long t = r / A.dim2;
+    long long i1 = t % A.dim1, ib = t / A.dim1;
+    long long fprev = -1;
+    float fr[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (; row < rend; row += 2, r += 2) {
+        const bool valid = r < rend;
+        const long long xoff = ib * A.sx_b + i1 * A.sx_d1 + i2 * A.sx_d2;
+        const long long ooff = ib * A.so_b + i1 * A.so_d1 + i2 * A.so_d2;
+        uint2 qv = make_uint2(0u, 0u), kv = make_uint2(0u, 0u);
+        if (valid) {
+            qv = ((const uint2*)((const uint16_t*)A.q + xoff))[lane & 15];
+            if (A.has_k) kv = ((const uint2*)((const uint16_t*)A.k + xoff))[lane & 15];
+            const long long frow = (A.fb == 1 ? 0 : ib) * A.sf_b + (A.fd1 == 1 ? 0 : i1) * A.sf_d1 +
+                                   (A.fd2 == 1 ? 0 : i2) * A.sf_d2;
+            if (frow != fprev) {
+                fprev = frow;
+                if (d < A.rot) load_freqs<FC, SPLIT>(A, frow, d, fr);
+                if (d + 2 < A.rot) load_freqs<FC, SPLIT>(A, frow, d + 2, fr + 4);
+            }
+        }
+        one64h<TC, FC, SPLIT>(qv, qsc, fr, A, A.qo, ooff, lane, valid);
+        if (A.has_k) one64h<TC, FC, SPLIT>(kv, ksc, fr, A, A.ko, ooff, lane, valid);
+        i2 += 2;                                                   // 下一列（兩列之後）
+        while (i2 >= A.dim2) { i2 -= A.dim2; if (++i1 == A.dim1) { i1 = 0; ++ib; } }
+    }
+}
+
+#define FK_ROPE64V(name, TC, FC, SPLIT) \
+    extern "C" __global__ __launch_bounds__(256) void name(Rope128Args A) { body64h<TC, FC, SPLIT>(A); }
+
+FK_ROPE64V(rms_rope_d64v_xh_fh_s, 0, 0, true)
+FK_ROPE64V(rms_rope_d64v_xh_fb_s, 0, 1, true)
+FK_ROPE64V(rms_rope_d64v_xb_fh_s, 1, 0, true)
+FK_ROPE64V(rms_rope_d64v_xb_fb_s, 1, 1, true)
+FK_ROPE64V(rms_rope_d64v_xh_fh_i, 0, 0, false)
+FK_ROPE64V(rms_rope_d64v_xh_fb_i, 0, 1, false)
+FK_ROPE64V(rms_rope_d64v_xb_fh_i, 1, 0, false)
+FK_ROPE64V(rms_rope_d64v_xb_fb_i, 1, 1, false)
