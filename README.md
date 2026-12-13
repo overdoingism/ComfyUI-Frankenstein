@@ -1,27 +1,27 @@
 # ComfyUI-Frankenstein
 
-> 本文件由 Claude（AI）撰寫。
+> This document was written by Claude (AI). 中文說明：[README.zh-TW.md](README.zh-TW.md)
 
-給 AMD RDNA4（gfx1201：Radeon AI PRO R9700、RX 9070 系列）上的 ComfyUI 用的加速：ComfyUI 插件、HIP kernel 庫，以及 PyTorch、hipBLASLt 的 patch。RX 9070 系列沒有測過；RX 9060 系列（gfx1200）不支援。
+Acceleration for ComfyUI on AMD RDNA4 (gfx1201: Radeon AI PRO R9700, RX 9070 series): ComfyUI plugins, a HIP kernel library, and patches to PyTorch and hipBLASLt. The RX 9070 series has not been tested; the RX 9060 series (gfx1200) is not supported.
 
-這裡只有我們自己的程式，不含上游（ComfyUI、ComfyUI-GGUF、PyTorch、ROCm 等）。各部分照它在用的上游版本寫在自己的 README（「測試過的版本」「建置環境」）；只是記錄，換成其他版本不保證能用，照這些清單也不保證能重現建置。
+This repository contains only our own code, not upstream's (ComfyUI, ComfyUI-GGUF, PyTorch, ROCm, etc.). Each part lists the upstream versions it is used with in its own README ("Tested versions", "Build environment"); these are only records: other versions are not guaranteed to work, and following these lists does not guarantee a reproducible build.
 
-## 內容
+## Contents
 
-| 資料夾 | 是什麼 | 授權 |
+| Folder | What it is | License |
 |---|---|---|
-| `ComfyUI-Frankenstein`（`af40fc1`） | 控制面：`/frankenstein/` 的網頁與 HTTP API、ComfyUI 側邊欄、MIOpen 的預先載入 | Apache-2.0 |
-| `ComfyUI-Frankenstein-Patches`（`2f5367d`） | ComfyUI 本體的補丁與節點（注意力 kernel、Wan VACE 跳過、卸載模型、文字編碼器的顯存、MiniMax H3 的 adaLN 與 SwiGLU 等） | GPL-3.0-only |
-| `ComfyUI-Frankenstein-GGUF`（`0e2d53b`） | ComfyUI-GGUF 的 fork 裡我們的部分：GGUF 原生反量化、LoRA 合成、量化 Linear（fp8／int8） | Apache-2.0 |
-| `ComfyUI-Frankenstein-Kitchen`（`980bc0b`） | comfy-kitchen 的後端（NVFP4 反量化、RMSNorm＋RoPE） | Apache-2.0 |
-| `frankenstein-kernels`（`d3d3729`） | HIP kernel 與 Python 介面（不依賴 ComfyUI） | Apache-2.0 |
-| `patches/2.15.0` | PyTorch 2.15.0（ROCm）的 patch | BSD-3-Clause |
-| `patches/rocm-10.1.0` | hipBLASLt（ROCm 10.1.0）的 patch | MIT |
+| `ComfyUI-Frankenstein` (`a835f8a`) | Control plane: the `/frankenstein/` web page and HTTP API, the ComfyUI sidebar, MIOpen preloading | Apache-2.0 |
+| `ComfyUI-Frankenstein-Patches` (`bc08bcb`) | Patches and nodes for ComfyUI itself (attention kernel, Wan VACE skip, model offloading, text encoder VRAM, MiniMax H3 adaLN and SwiGLU, etc.) | GPL-3.0-only |
+| `ComfyUI-Frankenstein-GGUF` (`5f2fd59`) | Our part of the ComfyUI-GGUF fork: native GGUF dequantization, fused LoRA, quantized Linear (fp8 / int8) | Apache-2.0 |
+| `ComfyUI-Frankenstein-Kitchen` (`8472c0d`) | A comfy-kitchen backend (NVFP4 dequantization, RMSNorm + RoPE) | Apache-2.0 |
+| `frankenstein-kernels` (`2b15aaa`) | HIP kernels and their Python interface (no dependency on ComfyUI) | Apache-2.0 |
+| `patches/2.15.0` | Patches to PyTorch 2.15.0 (ROCm) | BSD-3-Clause |
+| `patches/rocm-10.1.0` | A patch to hipBLASLt (ROCm 10.1.0) | MIT |
 
-- `ComfyUI-Frankenstein-GGUF` 是 [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF)（city96，Apache-2.0）的 fork，這裡只放我們的檔。要當成 ComfyUI 的自訂節點使用，得放進 ComfyUI-GGUF main `6ea2651e7df66d7585f6ffee804b20e92fb38b8a` 加上它的 PR #493、#472、#495、#496 之後的檔案（`dequant.py`、`loader.py`、`nodes.py`、`ops.py`、`requirements.txt`、`tools/`），再用這裡的 `__init__.py` 與 `pyproject.toml`。
-- 插件裡的 `frankenstein_core/` 是 `frankenstein-kernels` 的複本（`frankenstein-kernels` 的 `tools/vendor.py` 複製，`VENDOR.txt` 記錄來源 commit）。
-- `bin/frank_v2*.co` 來自 [frankenstein-wmma](https://github.com/overdoingism/frankenstein-wmma)（MIT）。
+- `ComfyUI-Frankenstein-GGUF` is a fork of [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) (city96, Apache-2.0); only our files are here. To use it as a ComfyUI custom node, it needs the files of ComfyUI-GGUF main `6ea2651e7df66d7585f6ffee804b20e92fb38b8a` with its PRs #493, #472, #495, #496 applied (`dequant.py`, `loader.py`, `nodes.py`, `ops.py`, `requirements.txt`, `tools/`), together with the `__init__.py` and `pyproject.toml` from here.
+- `frankenstein_core/` in the plugins is a copy of `frankenstein-kernels` (copied by `frankenstein-kernels`' `tools/vendor.py`; `VENDOR.txt` records the source commit).
+- `bin/frank_v2*.co` come from [frankenstein-wmma](https://github.com/overdoingism/frankenstein-wmma) (MIT).
 
-## 授權
+## License
 
-各資料夾的授權不同，見根目錄的 `LICENSE.md` 與各資料夾的授權檔。
+The folders have different licenses; see `LICENSE.md` at the root and the license file in each folder.
